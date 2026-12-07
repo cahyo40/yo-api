@@ -30,6 +30,15 @@ export default function HomePage() {
       </header>
 
       <Workspace />
+
+      <footer className="flex h-8 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-3 text-[11px] text-muted sm:px-4">
+        <span>
+          Built by <span className="font-medium text-fg">YoDev</span>
+        </span>
+        <span className="font-mono text-[10px] text-muted/80">
+          JSON · URL · 27 targets
+        </span>
+      </footer>
     </div>
   );
 }

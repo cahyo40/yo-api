@@ -237,16 +237,16 @@ export function InputPanel({
             className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4"
           >
             {urlSubTab === "endpoint" ? (
-              <div className="flex min-h-0 flex-1 flex-col gap-3">
-                <div className="flex flex-col gap-2 rounded border border-border bg-surface/50 p-3">
+              <div className="flex min-h-0 flex-1 flex-col gap-3.5">
+                <div className="flex flex-col gap-2.5 rounded border border-border bg-surface/50 p-3.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[11px] font-medium text-accent">
+                    <span className="rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-accent">
                       GET
                     </span>
                     <button
                       type="button"
                       onClick={() => setUrlSubTab("headers")}
-                      className="text-[11px] text-muted transition-[color] duration-120 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                      className="text-xs text-muted transition-[color] duration-120 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                     >
                       {activeHeaderCount > 0
                         ? `${activeHeaderCount} auth/header active →`
@@ -254,25 +254,25 @@ export function InputPanel({
                     </button>
                   </div>
 
-                  <div className="flex flex-col gap-2 sm:flex-row">
+                  <div className="flex flex-col gap-2.5 sm:flex-row">
                     <input
                       type="url"
                       value={url}
                       onChange={(e) => onUrlChange(e.target.value)}
                       aria-label="Endpoint URL"
                       placeholder="https://api.example.com/v1/users"
-                      className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                      className="h-10 min-w-0 flex-1 rounded border border-border bg-bg px-3 font-mono text-[13px] text-fg placeholder:text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                     />
                     <button
                       type="submit"
                       disabled={loading}
-                      className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded bg-accent px-3 text-xs font-medium text-bg transition-[color,background-color,opacity,border-color] duration-120 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                      className="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded bg-accent px-4 text-[13px] font-medium text-bg transition-[color,background-color,opacity,border-color] duration-120 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                     >
                       <svg
                         aria-hidden="true"
                         viewBox="0 0 16 16"
                         fill="none"
-                        className="size-3.5"
+                        className="size-4"
                       >
                         <path
                           d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"
@@ -426,7 +426,7 @@ export function InputPanel({
                           }
                           placeholder="Authorization"
                           aria-label="Header name"
-                          className="h-8 min-w-0 rounded border border-border bg-surface px-2.5 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          className="h-9 min-w-0 rounded border border-border bg-surface px-3 font-mono text-[13px] text-fg placeholder:text-muted/70 transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                         />
                         <input
                           type={row.masked ? "password" : "text"}
@@ -439,7 +439,7 @@ export function InputPanel({
                           aria-label="Header value"
                           autoComplete="off"
                           spellCheck={false}
-                          className="h-8 min-w-0 rounded border border-border bg-surface px-2.5 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          className="h-9 min-w-0 rounded border border-border bg-surface px-3 font-mono text-[13px] text-fg placeholder:text-muted/70 transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                         />
                         <div className="flex items-center justify-end gap-1">
                           <button
@@ -451,7 +451,7 @@ export function InputPanel({
                               row.masked ? "Show value" : "Hide value"
                             }
                             title={row.masked ? "Show value" : "Hide value"}
-                            className="h-8 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:bg-surface-2 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            className="h-9 rounded border border-border bg-transparent px-2.5 text-xs font-medium text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:bg-surface-2 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                           >
                             {row.masked ? "Show" : "Hide"}
                           </button>
@@ -460,7 +460,7 @@ export function InputPanel({
                             onClick={() => onRemoveHeader(row.id)}
                             aria-label="Remove header"
                             title="Remove header"
-                            className="flex size-8 items-center justify-center rounded border border-border bg-transparent text-xs text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:border-danger/40 hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            className="flex size-9 items-center justify-center rounded border border-border bg-transparent text-sm text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:border-danger/40 hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                           >
                             ×
                           </button>

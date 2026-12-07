@@ -627,7 +627,7 @@ export function Workspace() {
   }
 
   return (
-    <main className="flex min-h-[calc(100dvh-3.5rem)] flex-col overflow-x-hidden lg:grid lg:h-[calc(100dvh-3.5rem)] lg:grid-cols-[268px_minmax(0,1fr)_minmax(0,1fr)] lg:overflow-clip">
+    <main className="flex min-h-[calc(100dvh-5.5rem)] flex-col overflow-x-hidden lg:grid lg:h-[calc(100dvh-5.5rem)] lg:grid-cols-[268px_minmax(0,1fr)_minmax(0,1fr)] lg:overflow-clip">
       {/* Mobile target language selector (< lg) */}
       <div className="border-b border-border bg-surface px-3 py-2.5 lg:hidden">
         <label htmlFor={mobileSelectId} className="sr-only">
