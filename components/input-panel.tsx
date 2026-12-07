@@ -4,6 +4,7 @@ import { useId, useMemo, useRef, useState } from "react";
 import type { InputMode } from "@/lib/types";
 import { MAX_JSON_INPUT_LENGTH } from "@/lib/languages";
 import { TOKEN_CLASS_MAP, tokenizeCodeLine } from "@/lib/highlight";
+import { deriveCsvFilename, jsonToCsv } from "@/lib/csv";
 
 export type UrlHeaderDraft = {
   id: string;
@@ -63,6 +64,7 @@ export function InputPanel({
   const [urlSubTab, setUrlSubTab] = useState<"endpoint" | "headers">(
     "endpoint"
   );
+  const [responseView, setResponseView] = useState<"json" | "csv">("json");
   const [respCopied, setRespCopied] = useState<boolean>(false);
 
   const isOverLimit = jsonText.length > MAX_JSON_INPUT_LENGTH;
@@ -90,15 +92,46 @@ export function InputPanel({
     return lines.slice(0, 1500).map((l) => tokenizeCodeLine(l));
   }, [formattedResponse]);
 
+  const csvResult = useMemo(() => {
+    if (!urlResponseJson) return null;
+    return jsonToCsv(urlResponseJson);
+  }, [urlResponseJson]);
+
+  const csvLines = useMemo(() => {
+    if (!csvResult || !csvResult.ok) return [];
+    return csvResult.csv.split(/\r?\n/).slice(0, 1500);
+  }, [csvResult]);
+
   async function handleCopyResponse() {
-    if (!formattedResponse) return;
+    const textToCopy =
+      responseView === "csv"
+        ? csvResult && csvResult.ok
+          ? csvResult.csv
+          : null
+        : formattedResponse;
+    if (!textToCopy) return;
     try {
-      await navigator.clipboard.writeText(formattedResponse);
+      await navigator.clipboard.writeText(textToCopy);
       setRespCopied(true);
       setTimeout(() => setRespCopied(false), 1500);
     } catch {
       // Clipboard blocked
     }
+  }
+
+  function handleDownloadCsv() {
+    if (!csvResult || !csvResult.ok) return;
+    const blob = new Blob(["\uFEFF" + csvResult.csv], {
+      type: "text/csv;charset=utf-8",
+    });
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = deriveCsvFilename(url, typeName || "endpoint-data");
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
   }
 
   function handleTextareaScroll(e: React.UIEvent<HTMLTextAreaElement>) {
@@ -294,26 +327,108 @@ export function InputPanel({
 
                 {/* Endpoint JSON Response viewer */}
                 <div className="flex min-h-[220px] flex-1 flex-col overflow-hidden rounded border border-border bg-bg">
-                  <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3">
-                    <div className="flex items-center gap-2">
+                  <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-3 py-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-medium text-fg">
                         Response
                       </span>
                       {formattedResponse !== null && (
-                        <span className="rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                          {(formattedResponse.length / 1024).toFixed(1)} KB
-                        </span>
+                        <>
+                          <div
+                            role="tablist"
+                            aria-label="Response format"
+                            className="inline-flex rounded border border-border bg-bg p-0.5"
+                          >
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={responseView === "json"}
+                              onClick={() => setResponseView("json")}
+                              className={`h-5 rounded-sm px-2 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                                responseView === "json"
+                                  ? "bg-surface-2 text-fg"
+                                  : "text-muted hover:text-fg"
+                              }`}
+                            >
+                              JSON
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={responseView === "csv"}
+                              onClick={() => setResponseView("csv")}
+                              className={`h-5 rounded-sm px-2 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                                responseView === "csv"
+                                  ? "bg-surface-2 text-fg"
+                                  : "text-muted hover:text-fg"
+                              }`}
+                            >
+                              CSV
+                            </button>
+                          </div>
+
+                          {responseView === "csv" &&
+                          csvResult &&
+                          csvResult.ok ? (
+                            <span className="rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] text-muted">
+                              {csvResult.rowCount} rows ·{" "}
+                              {csvResult.columnCount} cols
+                              {csvResult.sourcePath
+                                ? ` · .${csvResult.sourcePath}`
+                                : ""}
+                            </span>
+                          ) : (
+                            <span className="rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] text-muted">
+                              {(formattedResponse.length / 1024).toFixed(1)} KB
+                            </span>
+                          )}
+                        </>
                       )}
                     </div>
 
                     {formattedResponse !== null && (
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           onClick={handleCopyResponse}
-                          className="h-6 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          disabled={
+                            responseView === "csv" &&
+                            (!csvResult || !csvResult.ok)
+                          }
+                          className="h-6 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color,opacity] duration-120 hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                         >
-                          {respCopied ? "Copied" : "Copy"}
+                          {respCopied
+                            ? "Copied"
+                            : responseView === "csv"
+                              ? "Copy CSV"
+                              : "Copy"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleDownloadCsv}
+                          disabled={!csvResult || !csvResult.ok}
+                          title={
+                            csvResult && !csvResult.ok
+                              ? csvResult.error
+                              : "Download endpoint data as CSV"
+                          }
+                          className="inline-flex h-6 items-center gap-1 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color,opacity] duration-120 hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                        >
+                          <svg
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.5"
+                            className="h-3 w-3"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M8 2.5v8m0 0L4.75 7.25M8 10.5l3.25-3.25M3 13.5h10"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                          <span>Download CSV</span>
                         </button>
                         <button
                           type="button"
@@ -338,6 +453,39 @@ export function InputPanel({
                         Click Fetch &amp; generate to inspect the endpoint JSON
                         response.
                       </p>
+                    ) : responseView === "csv" ? (
+                      csvResult && csvResult.ok ? (
+                        <div className="flex min-h-full">
+                          <div
+                            aria-hidden="true"
+                            className="w-9 shrink-0 border-r border-border/60 bg-surface/35 py-2.5 pr-2 text-right font-mono text-[11px] leading-5 text-muted/55 select-none"
+                          >
+                            {csvLines.map((_, idx) => (
+                              <div key={idx}>{idx + 1}</div>
+                            ))}
+                          </div>
+                          <pre className="min-w-0 flex-1 overflow-x-auto p-2.5 font-mono text-[12px] leading-5 text-fg">
+                            <code>
+                              {csvLines.map((line, lineIdx) => (
+                                <div
+                                  key={lineIdx}
+                                  className={
+                                    lineIdx === 0
+                                      ? "min-h-5 font-semibold text-accent"
+                                      : "min-h-5"
+                                  }
+                                >
+                                  {line}
+                                </div>
+                              ))}
+                            </code>
+                          </pre>
+                        </div>
+                      ) : (
+                        <p className="p-3 text-xs text-muted">
+                          {csvResult?.error ?? "Unable to convert to CSV."}
+                        </p>
+                      )
                     ) : (
                       <div className="flex min-h-full">
                         <div
