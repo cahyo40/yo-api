@@ -3,7 +3,6 @@
 import { useMemo, useState } from "react";
 import type { LanguageInfo } from "@/lib/types";
 import { groupLanguages } from "@/lib/languages";
-import { OptionsPanel } from "./options-panel";
 
 export type LanguageSidebarProps = {
   languages: LanguageInfo[];
@@ -13,13 +12,8 @@ export type LanguageSidebarProps = {
   selectedLangId: string;
   onSelectLang: (langId: string) => void;
   activeLanguage: LanguageInfo | undefined;
-  options: Record<string, boolean | string>;
-  onOptionChange: (
-    name: string,
-    value: boolean | string | undefined,
-    immediate: boolean
-  ) => void;
-  onResetOptions: () => void;
+  modifiedOptionsCount: number;
+  onOpenOptions: () => void;
 };
 
 export function LanguageSidebar({
@@ -30,9 +24,8 @@ export function LanguageSidebar({
   selectedLangId,
   onSelectLang,
   activeLanguage,
-  options,
-  onOptionChange,
-  onResetOptions,
+  modifiedOptionsCount,
+  onOpenOptions,
 }: LanguageSidebarProps) {
   const [query, setQuery] = useState("");
 
@@ -182,41 +175,42 @@ export function LanguageSidebar({
         )}
       </div>
 
-      {/* Desktop options drawer */}
+      {/* Desktop options dialog trigger */}
       {activeLanguage && (
-        <details
-          open
-          className="group flex max-h-[42%] shrink-0 flex-col border-t border-border bg-surface"
-        >
-          <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2.5 text-xs font-medium text-fg select-none transition-[color,background-color,opacity] duration-120 hover:bg-surface-2/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 [&::-webkit-details-marker]:hidden">
+        <div className="shrink-0 border-t border-border bg-surface p-2.5">
+          <button
+            type="button"
+            onClick={onOpenOptions}
+            className="flex h-9 w-full items-center justify-between gap-2 rounded border border-border bg-bg px-3 text-xs font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          >
             <span className="truncate">
               Options: {activeLanguage.displayName} (
               {activeLanguage.options.length})
             </span>
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 16 16"
-              fill="none"
-              className="ml-2 size-3.5 shrink-0 text-muted group-open:rotate-180"
-            >
-              <path
-                d="M4 6l4 4 4-4"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </summary>
-          <div className="min-h-0 flex-1 overflow-y-auto border-t border-border/70 px-3 pb-3">
-            <OptionsPanel
-              optionsDef={activeLanguage.options}
-              values={options}
-              onChange={onOptionChange}
-              onReset={onResetOptions}
-            />
-          </div>
-        </details>
+            {modifiedOptionsCount > 0 ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded bg-accent/15 px-1.5 py-0.5 font-mono text-[10px] text-accent">
+                {modifiedOptionsCount}
+              </span>
+            ) : (
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 16 16"
+                fill="none"
+                className="size-3.5 shrink-0 text-muted"
+              >
+                <path
+                  d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                />
+                <circle cx="5.5" cy="4.5" r="1.2" fill="currentColor" />
+                <circle cx="10.5" cy="8" r="1.2" fill="currentColor" />
+                <circle cx="6.5" cy="11.5" r="1.2" fill="currentColor" />
+              </svg>
+            )}
+          </button>
+        </div>
       )}
     </aside>
   );

@@ -21,6 +21,7 @@ import { LanguageSidebar } from "./language-sidebar";
 import { InputPanel, type UrlHeaderDraft } from "./input-panel";
 import { OutputPanel } from "./output-panel";
 import { ModalDialog } from "./modal-dialog";
+import { OptionsModal } from "./options-modal";
 
 const DRAFT_STORAGE_KEY = "yoapi.draft";
 
@@ -103,6 +104,7 @@ export function Workspace() {
   const [outputError, setOutputError] = useState<string | null>(null);
   const [urlResponseJson, setUrlResponseJson] = useState<string | null>(null);
   const [confirmSampleOpen, setConfirmSampleOpen] = useState<boolean>(false);
+  const [optionsModalOpen, setOptionsModalOpen] = useState<boolean>(false);
 
   // Concurrency & timers
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -671,7 +673,7 @@ export function Workspace() {
         </select>
       </div>
 
-      {/* Left pane (desktop): Language sidebar + options */}
+      {/* Left pane (desktop): Language sidebar */}
       <LanguageSidebar
         languages={languages}
         loading={languagesLoading}
@@ -680,9 +682,8 @@ export function Workspace() {
         selectedLangId={lang}
         onSelectLang={handleSelectLang}
         activeLanguage={activeLanguage}
-        options={options}
-        onOptionChange={handleOptionChange}
-        onResetOptions={handleResetOptions}
+        modifiedOptionsCount={Object.keys(options).length}
+        onOpenOptions={() => setOptionsModalOpen(true)}
       />
 
       {/* Middle pane: JSON / URL Input */}
@@ -708,7 +709,7 @@ export function Workspace() {
         error={inputError}
       />
 
-      {/* Right pane: Generated Code Output + mobile options */}
+      {/* Right pane: Generated Code Output */}
       <OutputPanel
         code={code}
         extension={extension}
@@ -716,9 +717,17 @@ export function Workspace() {
         loading={loading}
         error={outputError}
         activeLanguage={activeLanguage}
+        modifiedOptionsCount={Object.keys(options).length}
+        onOpenOptions={() => setOptionsModalOpen(true)}
+      />
+
+      <OptionsModal
+        open={optionsModalOpen}
+        activeLanguage={activeLanguage}
         options={options}
         onOptionChange={handleOptionChange}
         onResetOptions={handleResetOptions}
+        onClose={() => setOptionsModalOpen(false)}
       />
 
       <ModalDialog

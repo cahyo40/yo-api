@@ -4,7 +4,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { LanguageInfo } from "@/lib/types";
 import { DEFAULT_TYPE_NAME, TYPE_NAME_REGEX } from "@/lib/languages";
 import { TOKEN_CLASS_MAP, tokenizeCodeLine } from "@/lib/highlight";
-import { OptionsPanel } from "./options-panel";
 
 export type OutputPanelProps = {
   code: string;
@@ -13,13 +12,8 @@ export type OutputPanelProps = {
   loading: boolean;
   error: string | null;
   activeLanguage: LanguageInfo | undefined;
-  options: Record<string, boolean | string>;
-  onOptionChange: (
-    name: string,
-    value: boolean | string | undefined,
-    immediate: boolean
-  ) => void;
-  onResetOptions: () => void;
+  modifiedOptionsCount: number;
+  onOpenOptions: () => void;
 };
 
 const SKELETON_WIDTHS = [
@@ -44,9 +38,8 @@ export function OutputPanel({
   loading,
   error,
   activeLanguage,
-  options,
-  onOptionChange,
-  onResetOptions,
+  modifiedOptionsCount,
+  onOpenOptions,
 }: OutputPanelProps) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle"
@@ -135,6 +128,20 @@ export function OutputPanel({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {activeLanguage && (
+            <button
+              type="button"
+              onClick={onOpenOptions}
+              className="inline-flex h-7 items-center gap-1.5 rounded border border-border bg-transparent px-2.5 text-xs font-medium text-fg transition-[color,background-color,opacity,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+            >
+              <span>Options</span>
+              {modifiedOptionsCount > 0 && (
+                <span className="rounded bg-accent/15 px-1 font-mono text-[10px] text-accent">
+                  {modifiedOptionsCount}
+                </span>
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={handleCopy}
@@ -263,40 +270,6 @@ export function OutputPanel({
           </div>
         )}
       </div>
-
-      {/* Mobile options collapsible */}
-      {activeLanguage && (
-        <details className="group border-t border-border bg-surface lg:hidden">
-          <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2.5 text-xs font-medium text-fg select-none transition-[color,background-color,opacity] duration-120 hover:bg-surface-2/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 [&::-webkit-details-marker]:hidden">
-            <span className="truncate">
-              Options: {activeLanguage.displayName} (
-              {activeLanguage.options.length})
-            </span>
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 16 16"
-              fill="none"
-              className="ml-2 size-3.5 shrink-0 text-muted group-open:rotate-180"
-            >
-              <path
-                d="M4 6l4 4 4-4"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </summary>
-          <div className="border-t border-border/70 px-3 pb-3">
-            <OptionsPanel
-              optionsDef={activeLanguage.options}
-              values={options}
-              onChange={onOptionChange}
-              onReset={onResetOptions}
-            />
-          </div>
-        </details>
-      )}
     </section>
   );
 }
