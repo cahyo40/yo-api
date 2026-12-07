@@ -30,8 +30,16 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
+# env files & secrets
 .env*
+*.key
+*.crt
+*.p12
+
+# internal docs & planning (keep local only)
+/docs/
+/YOAPI_JSON_TO_MODELS_PLAN.md
+/cache/
 
 # vercel
 .vercel
