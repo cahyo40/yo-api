@@ -48,6 +48,8 @@ export type GenerateRequest = {
 export type GenerateSuccessResponse = {
   code: string;
   extension: string;
+  /** Returned only for mode === "url" so the UI can display the fetched JSON response */
+  sourceJson?: string;
 };
 
 export type GenerateErrorResponse = {

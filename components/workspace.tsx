@@ -101,6 +101,7 @@ export function Workspace() {
   const [loading, setLoading] = useState<boolean>(false);
   const [inputError, setInputError] = useState<string | null>(null);
   const [outputError, setOutputError] = useState<string | null>(null);
+  const [urlResponseJson, setUrlResponseJson] = useState<string | null>(null);
   const [confirmSampleOpen, setConfirmSampleOpen] = useState<boolean>(false);
 
   // Concurrency & timers
@@ -167,6 +168,9 @@ export function Workspace() {
             url: payload.url,
             headers: payload.headers ?? [],
           };
+          if (typeof data.sourceJson === "string") {
+            setUrlResponseJson(data.sourceJson);
+          }
         }
       } catch (err) {
         if (reqId !== requestSeqRef.current || controller.signal.aborted) {
@@ -560,6 +564,18 @@ export function Workspace() {
     setInputError(validateTypeNameClient(typeName));
   }
 
+  function handleUseResponseInJson() {
+    if (!urlResponseJson) return;
+    let nextText = urlResponseJson;
+    try {
+      nextText = JSON.stringify(JSON.parse(urlResponseJson), null, 2);
+    } catch {
+      // Keep raw text if formatting fails
+    }
+    setMode("json");
+    handleJsonChange(nextText);
+  }
+
   function handleUrlSubmit() {
     const typeErr = validateTypeNameClient(typeName);
     if (typeErr) {
@@ -681,6 +697,8 @@ export function Workspace() {
         onAddHeader={handleAddHeader}
         onUpdateHeader={handleUpdateHeader}
         onRemoveHeader={handleRemoveHeader}
+        urlResponseJson={urlResponseJson}
+        onUseResponseInJson={handleUseResponseInJson}
         onUrlSubmit={handleUrlSubmit}
         typeName={typeName}
         onTypeNameChange={handleTypeNameChange}

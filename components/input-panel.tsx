@@ -1,8 +1,9 @@
 "use client";
 
-import { useId, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import type { InputMode } from "@/lib/types";
 import { MAX_JSON_INPUT_LENGTH } from "@/lib/languages";
+import { TOKEN_CLASS_MAP, tokenizeCodeLine } from "@/lib/highlight";
 
 export type UrlHeaderDraft = {
   id: string;
@@ -25,6 +26,8 @@ export type InputPanelProps = {
     patch: Partial<Pick<UrlHeaderDraft, "name" | "value" | "masked">>
   ) => void;
   onRemoveHeader: (id: string) => void;
+  urlResponseJson: string | null;
+  onUseResponseInJson: () => void;
   onUrlSubmit: () => void;
   typeName: string;
   onTypeNameChange: (name: string) => void;
@@ -45,6 +48,8 @@ export function InputPanel({
   onAddHeader,
   onUpdateHeader,
   onRemoveHeader,
+  urlResponseJson,
+  onUseResponseInJson,
   onUrlSubmit,
   typeName,
   onTypeNameChange,
@@ -58,12 +63,43 @@ export function InputPanel({
   const [urlSubTab, setUrlSubTab] = useState<"endpoint" | "headers">(
     "endpoint"
   );
+  const [respCopied, setRespCopied] = useState<boolean>(false);
 
   const isOverLimit = jsonText.length > MAX_JSON_INPUT_LENGTH;
   const lineCount = Math.max(1, jsonText.split("\n").length);
   const activeHeaderCount = urlHeaders.filter(
     (h) => h.name.trim().length > 0 || h.value.length > 0
   ).length;
+
+  const formattedResponse = useMemo(() => {
+    if (!urlResponseJson) return null;
+    if (urlResponseJson.length > MAX_JSON_INPUT_LENGTH) {
+      return urlResponseJson;
+    }
+    try {
+      return JSON.stringify(JSON.parse(urlResponseJson), null, 2);
+    } catch {
+      return urlResponseJson;
+    }
+  }, [urlResponseJson]);
+
+  const responseLines = useMemo(() => {
+    if (!formattedResponse) return [];
+    const lines = formattedResponse.split("\n");
+    // Cap syntax tokenization at 1,500 lines to keep large 2 MB responses snappy
+    return lines.slice(0, 1500).map((l) => tokenizeCodeLine(l));
+  }, [formattedResponse]);
+
+  async function handleCopyResponse() {
+    if (!formattedResponse) return;
+    try {
+      await navigator.clipboard.writeText(formattedResponse);
+      setRespCopied(true);
+      setTimeout(() => setRespCopied(false), 1500);
+    } catch {
+      // Clipboard blocked
+    }
+  }
 
   function handleTextareaScroll(e: React.UIEvent<HTMLTextAreaElement>) {
     if (gutterRef.current) {
@@ -201,7 +237,7 @@ export function InputPanel({
             className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4"
           >
             {urlSubTab === "endpoint" ? (
-              <div className="flex flex-col gap-3">
+              <div className="flex min-h-0 flex-1 flex-col gap-3">
                 <div className="flex flex-col gap-2 rounded border border-border bg-surface/50 p-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono text-[11px] font-medium text-accent">
@@ -255,6 +291,88 @@ export function InputPanel({
                   Public HTTP/HTTPS GET endpoints returning JSON (max 2 MB, 10s
                   timeout).
                 </p>
+
+                {/* Endpoint JSON Response viewer */}
+                <div className="flex min-h-[220px] flex-1 flex-col overflow-hidden rounded border border-border bg-bg">
+                  <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-medium text-fg">
+                        Response
+                      </span>
+                      {formattedResponse !== null && (
+                        <span className="rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] text-muted">
+                          {(formattedResponse.length / 1024).toFixed(1)} KB
+                        </span>
+                      )}
+                    </div>
+
+                    {formattedResponse !== null && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleCopyResponse}
+                          className="h-6 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                        >
+                          {respCopied ? "Copied" : "Copy"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={onUseResponseInJson}
+                          className="h-6 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                        >
+                          Edit in JSON
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="min-h-0 flex-1 overflow-auto">
+                    {loading ? (
+                      <div className="space-y-2 p-3">
+                        <div className="h-3.5 w-2/3 rounded bg-surface-2 animate-pulse motion-reduce:animate-none" />
+                        <div className="h-3.5 w-1/2 rounded bg-surface-2 animate-pulse motion-reduce:animate-none" />
+                        <div className="h-3.5 w-3/4 rounded bg-surface-2 animate-pulse motion-reduce:animate-none" />
+                      </div>
+                    ) : formattedResponse === null ? (
+                      <p className="p-3 text-xs text-muted">
+                        Click Fetch &amp; generate to inspect the endpoint JSON
+                        response.
+                      </p>
+                    ) : (
+                      <div className="flex min-h-full">
+                        <div
+                          aria-hidden="true"
+                          className="w-9 shrink-0 border-r border-border/60 bg-surface/35 py-2.5 pr-2 text-right font-mono text-[11px] leading-5 text-muted/55 select-none"
+                        >
+                          {responseLines.map((_, idx) => (
+                            <div key={idx}>{idx + 1}</div>
+                          ))}
+                        </div>
+                        <pre className="min-w-0 flex-1 overflow-x-auto p-2.5 font-mono text-[12px] leading-5 text-fg">
+                          <code>
+                            {responseLines.map((tokens, lineIdx) => (
+                              <div key={lineIdx} className="min-h-5">
+                                {tokens.length === 1 &&
+                                tokens[0].text === "" ? (
+                                  "\n"
+                                ) : (
+                                  tokens.map((tok, tokIdx) => (
+                                    <span
+                                      key={tokIdx}
+                                      className={TOKEN_CLASS_MAP[tok.kind]}
+                                    >
+                                      {tok.text}
+                                    </span>
+                                  ))
+                                )}
+                              </div>
+                            ))}
+                          </code>
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
             ) : (
               <div className="flex flex-col gap-3">

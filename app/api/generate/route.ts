@@ -170,6 +170,7 @@ export async function POST(request: Request) {
       {
         code,
         extension: targetLanguage.extension,
+        ...(body.mode === "url" ? { sourceJson: jsonText } : {}),
       },
       {
         status: 200,
