@@ -316,7 +316,7 @@ export function CollectionsDrawer({
                     placeholder="Folder name"
                     aria-label="New folder name"
                     autoFocus
-                    className="h-7 min-w-0 flex-1 rounded border border-border bg-bg px-2.5 text-xs text-fg placeholder:text-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                    className="h-7 min-w-0 flex-1 rounded border border-border bg-bg px-2.5 text-xs text-fg placeholder:text-muted focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                   />
                   <button
                     type="submit"

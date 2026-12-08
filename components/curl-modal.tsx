@@ -157,7 +157,7 @@ export function CurlModal({
                 rows={7}
                 spellCheck={false}
                 placeholder={`curl -X POST https://api.example.com/v1/users -H "Authorization: Bearer token" -d '{"name":"Ada"}'`}
-                className="w-full resize-y rounded border border-border bg-bg p-3 font-mono text-[13px] leading-6 text-fg placeholder:text-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                className="w-full resize-y rounded border border-border bg-bg p-3 font-mono text-[13px] leading-6 text-fg placeholder:text-muted focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
               />
             </div>
 

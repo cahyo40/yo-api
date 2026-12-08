@@ -1,4 +1,4 @@
-import { parseUrlParams, syncUrlWithParams } from "./env-vars.ts";
+import { parseFormUrlEncoded, parseUrlParams, serializeFormUrlEncoded, syncUrlWithParams } from "./env-vars.ts";
 import { DEFAULT_LANGUAGE_ID, DEFAULT_TYPE_NAME } from "./languages.ts";
 import type {
   BodyMode,
@@ -122,6 +122,14 @@ function normalizeOptions(raw: unknown): Record<string, boolean | string> {
 function normalizeSavedRequest(raw: unknown): SavedRequest | null {
   if (!isRecord(raw)) return null;
   const url = typeof raw.url === "string" ? raw.url : "";
+  const bodyMode = normalizeBodyMode(raw.bodyMode);
+  const bodyText = typeof raw.bodyText === "string" ? raw.bodyText : "";
+  const formParams = Array.isArray(raw.formParams)
+    ? normalizeKeyValueEntries(raw.formParams, "form")
+    : bodyMode === "form" && bodyText
+      ? parseFormUrlEncoded(bodyText)
+      : undefined;
+
   return {
     id: typeof raw.id === "string" && raw.id ? raw.id : makeId("req"),
     name: typeof raw.name === "string" && raw.name ? raw.name : url || "Untitled Request",
@@ -129,8 +137,9 @@ function normalizeSavedRequest(raw: unknown): SavedRequest | null {
     url,
     params: normalizeKeyValueEntries(raw.params, "param"),
     headers: normalizeKeyValueEntries(raw.headers, "hdr"),
-    bodyMode: normalizeBodyMode(raw.bodyMode),
-    bodyText: typeof raw.bodyText === "string" ? raw.bodyText : "",
+    bodyMode,
+    bodyText,
+    ...(formParams ? { formParams } : {}),
     targetLang:
       typeof raw.targetLang === "string" && raw.targetLang
         ? raw.targetLang
@@ -163,6 +172,14 @@ function normalizeCollectionFolder(raw: unknown): CollectionFolder | null {
 
 function normalizeHistoryItem(raw: unknown): RequestHistoryItem | null {
   if (!isRecord(raw)) return null;
+  const bodyMode = normalizeBodyMode(raw.bodyMode);
+  const bodyText = typeof raw.bodyText === "string" ? raw.bodyText : "";
+  const formParams = Array.isArray(raw.formParams)
+    ? normalizeKeyValueEntries(raw.formParams, "form")
+    : bodyMode === "form" && bodyText
+      ? parseFormUrlEncoded(bodyText)
+      : undefined;
+
   return {
     id: typeof raw.id === "string" && raw.id ? raw.id : makeId("hist"),
     timestamp: typeof raw.timestamp === "number" ? raw.timestamp : Date.now(),
@@ -173,8 +190,9 @@ function normalizeHistoryItem(raw: unknown): RequestHistoryItem | null {
     sizeBytes: typeof raw.sizeBytes === "number" ? raw.sizeBytes : 0,
     params: normalizeKeyValueEntries(raw.params, "param"),
     headers: normalizeKeyValueEntries(raw.headers, "hdr"),
-    bodyMode: normalizeBodyMode(raw.bodyMode),
-    bodyText: typeof raw.bodyText === "string" ? raw.bodyText : "",
+    bodyMode,
+    bodyText,
+    ...(formParams ? { formParams } : {}),
   };
 }
 
@@ -447,7 +465,7 @@ function parsePostmanUrl(rawUrl: unknown): { url: string; params: KeyValueEntry[
 function parsePostmanBody(
   rawBody: unknown,
   headers: KeyValueEntry[]
-): { bodyMode: BodyMode; bodyText: string } {
+): { bodyMode: BodyMode; bodyText: string; formParams?: KeyValueEntry[] } {
   if (!isRecord(rawBody)) {
     return { bodyMode: "none", bodyText: "" };
   }
@@ -491,17 +509,22 @@ function parsePostmanBody(
   }
 
   if (mode === "urlencoded" && Array.isArray(rawBody.urlencoded)) {
-    const pairs: string[] = [];
+    const formParams: KeyValueEntry[] = [];
     for (const entry of rawBody.urlencoded) {
-      if (!isRecord(entry) || entry.disabled === true) continue;
+      if (!isRecord(entry)) continue;
       const key = typeof entry.key === "string" ? entry.key : "";
       const val = typeof entry.value === "string" ? entry.value : "";
-      if (!key) continue;
-      pairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(val)}`);
+      formParams.push({
+        id: makeId("form"),
+        name: key,
+        value: val,
+        enabled: entry.disabled !== true,
+      });
     }
     return {
       bodyMode: "form",
-      bodyText: pairs.join("&"),
+      bodyText: serializeFormUrlEncoded(formParams),
+      formParams,
     };
   }
 
@@ -529,7 +552,7 @@ function mapPostmanRequestItem(item: Record<string, unknown>, now: number): Save
   }
 
   const { url, params } = parsePostmanUrl(reqObj.url);
-  const { bodyMode, bodyText } = parsePostmanBody(reqObj.body, headers);
+  const { bodyMode, bodyText, formParams } = parsePostmanBody(reqObj.body, headers);
 
   return {
     id: makeId("req"),
@@ -540,6 +563,7 @@ function mapPostmanRequestItem(item: Record<string, unknown>, now: number): Save
     headers,
     bodyMode,
     bodyText,
+    ...(formParams ? { formParams } : {}),
     targetLang: DEFAULT_LANGUAGE_ID,
     typeName: DEFAULT_TYPE_NAME,
     options: {},
@@ -652,18 +676,15 @@ export function exportPostmanCollection(folder: CollectionFolder): string {
         raw: req.bodyText,
       };
     } else if (req.bodyMode === "form") {
-      const urlencoded = req.bodyText
-        .split("&")
-        .filter(Boolean)
-        .map((pair) => {
-          const eqIdx = pair.indexOf("=");
-          const k = eqIdx === -1 ? pair : pair.slice(0, eqIdx);
-          const v = eqIdx === -1 ? "" : pair.slice(eqIdx + 1);
-          return {
-            key: decodeURIComponent(k),
-            value: decodeURIComponent(v),
-          };
-        });
+      const formRows =
+        req.formParams && req.formParams.length > 0
+          ? req.formParams
+          : parseFormUrlEncoded(req.bodyText);
+      const urlencoded = formRows.map((row) => ({
+        key: row.name,
+        value: row.value,
+        ...(row.enabled ? {} : { disabled: true }),
+      }));
       body = {
         mode: "urlencoded",
         urlencoded,

@@ -11,6 +11,7 @@ import type {
 import { MAX_JSON_INPUT_LENGTH } from "@/lib/languages";
 import { TOKEN_CLASS_MAP, tokenizeCodeLine } from "@/lib/highlight";
 import { deriveCsvFilename, jsonToCsv } from "@/lib/csv";
+import { formatFormBulkText, parseFormUrlEncoded } from "@/lib/env-vars";
 import { computeJsonDiff } from "@/lib/schema-diff";
 import { CsvTable } from "@/components/csv-table";
 
@@ -42,6 +43,14 @@ export type InputPanelProps = {
   onBodyModeChange: (bodyMode: BodyMode) => void;
   bodyText: string;
   onBodyTextChange: (text: string) => void;
+  formParams: KeyValueEntry[];
+  onAddFormParam: () => void;
+  onUpdateFormParam: (
+    id: string,
+    patch: Partial<Pick<KeyValueEntry, "name" | "value" | "enabled">>
+  ) => void;
+  onRemoveFormParam: (id: string) => void;
+  onReplaceFormParams: (entries: KeyValueEntry[]) => void;
   // Variables & cURL & Save
   unresolvedVars: string[];
   onOpenEnvModal: () => void;
@@ -151,6 +160,11 @@ export function InputPanel({
   onBodyModeChange,
   bodyText,
   onBodyTextChange,
+  formParams,
+  onAddFormParam,
+  onUpdateFormParam,
+  onRemoveFormParam,
+  onReplaceFormParams,
   unresolvedVars,
   onOpenEnvModal,
   onOpenCurlModal,
@@ -176,6 +190,8 @@ export function InputPanel({
   const [configTab, setConfigTab] = useState<ConfigTab>("params");
   const [configOpen, setConfigOpen] = useState<boolean>(false);
   const [bodyFormatError, setBodyFormatError] = useState<string | null>(null);
+  const [formBulkMode, setFormBulkMode] = useState<boolean>(false);
+  const [formBulkDraft, setFormBulkDraft] = useState<string>("");
 
   const [responseView, setResponseView] = useState<ResponseTab>("json");
   const [csvSubView, setCsvSubView] = useState<"table" | "raw">("table");
@@ -201,8 +217,19 @@ export function InputPanel({
   const activeHeaderCount = headers.filter(
     (h) => h.enabled && (h.name.trim().length > 0 || h.value.length > 0)
   ).length;
+  const activeFormCount = formParams.filter(
+    (f) => f.enabled && (f.name.trim().length > 0 || f.value.length > 0)
+  ).length;
 
   const isBodyDisabled = method === "GET" || method === "HEAD";
+  const hasActiveBody =
+    !isBodyDisabled &&
+    ((bodyMode === "form" && activeFormCount > 0) ||
+      ((bodyMode === "json" || bodyMode === "raw") &&
+        bodyText.trim().length > 0));
+  const hasCustomContentType = headers.some(
+    (h) => h.enabled && h.name.trim().toLowerCase() === "content-type"
+  );
 
   const effectiveResponseView: ResponseTab = useMemo(() => {
     if (!response) return "raw";
@@ -528,56 +555,75 @@ export function InputPanel({
 
             {/* Request Config Card: Params | Headers | Body */}
             <div className="shrink-0 overflow-hidden rounded border border-border bg-surface/40">
-              <div className="flex items-center justify-between gap-2 border-b border-border/80 bg-surface px-2.5 py-1.5">
+              <div className="flex items-center justify-between gap-2 border-b border-border/80 bg-surface px-2.5">
                 <div
                   role="tablist"
                   aria-label="Request configuration"
-                  className="inline-flex rounded border border-border bg-bg p-0.5"
+                  className="flex items-center gap-1"
                 >
                   <button
                     type="button"
                     role="tab"
                     aria-selected={configOpen && configTab === "params"}
                     onClick={() => handleConfigTabClick("params")}
-                    className={`h-6 rounded-sm px-2.5 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                    className={`relative h-9 px-2.5 text-xs font-medium transition-[color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 ${
                       configOpen && configTab === "params"
-                        ? "bg-surface-2 text-fg"
+                        ? "text-fg"
                         : "text-muted hover:text-fg"
                     }`}
                   >
                     Params
                     {activeParamCount > 0 ? ` (${activeParamCount})` : ""}
+                    {configOpen && configTab === "params" && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-x-1 bottom-0 h-0.5 bg-accent"
+                      />
+                    )}
                   </button>
                   <button
                     type="button"
                     role="tab"
                     aria-selected={configOpen && configTab === "headers"}
                     onClick={() => handleConfigTabClick("headers")}
-                    className={`h-6 rounded-sm px-2.5 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                    className={`relative h-9 px-2.5 text-xs font-medium transition-[color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 ${
                       configOpen && configTab === "headers"
-                        ? "bg-surface-2 text-fg"
+                        ? "text-fg"
                         : "text-muted hover:text-fg"
                     }`}
                   >
                     Headers
                     {activeHeaderCount > 0 ? ` (${activeHeaderCount})` : ""}
+                    {configOpen && configTab === "headers" && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-x-1 bottom-0 h-0.5 bg-accent"
+                      />
+                    )}
                   </button>
                   <button
                     type="button"
                     role="tab"
                     aria-selected={configOpen && configTab === "body"}
                     onClick={() => handleConfigTabClick("body")}
-                    className={`inline-flex h-6 items-center gap-1.5 rounded-sm px-2.5 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                    className={`relative inline-flex h-9 items-center gap-1.5 px-2.5 text-xs font-medium transition-[color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 ${
                       configOpen && configTab === "body"
-                        ? "bg-surface-2 text-fg"
+                        ? "text-fg"
                         : "text-muted hover:text-fg"
                     }`}
                   >
                     <span>Body</span>
-                    {!isBodyDisabled && bodyMode !== "none" && (
+                    {hasActiveBody && (
+                      <span className="rounded bg-accent/15 px-1.5 py-0.5 font-mono text-[11px] leading-none text-accent">
+                        {bodyMode === "form"
+                          ? `FORM (${activeFormCount})`
+                          : bodyMode.toUpperCase()}
+                      </span>
+                    )}
+                    {configOpen && configTab === "body" && (
                       <span
                         aria-hidden="true"
-                        className="inline-block size-1.5 rounded-full bg-accent"
+                        className="absolute inset-x-1 bottom-0 h-0.5 bg-accent"
                       />
                     )}
                   </button>
@@ -594,12 +640,13 @@ export function InputPanel({
               </div>
 
               {configOpen && (
-                <div className="max-h-56 overflow-y-auto p-3">
+                <div className="max-h-72 overflow-y-auto p-3">
                   {configTab === "params" && (
                     <div className="flex flex-col gap-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-medium text-muted">
-                          Query parameters
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-muted">
+                          URL query parameters{" "}
+                          <span className="font-mono text-fg/80">(?key=value)</span>
                         </span>
                         <button
                           type="button"
@@ -613,64 +660,21 @@ export function InputPanel({
                       {params.length === 0 ? (
                         <p className="rounded border border-dashed border-border bg-bg/60 px-3 py-2.5 text-center text-xs text-muted">
                           No query parameters yet. Parameters stay synced with
-                          the endpoint URL.
+                          the URL bar (?a=b). Use Body → Form for POST payloads.
                         </p>
                       ) : (
-                        <div className="flex flex-col gap-1.5">
-                          {params.map((row) => (
-                            <div
-                              key={row.id}
-                              className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={row.enabled}
-                                onChange={(e) =>
-                                  onUpdateParam(row.id, {
-                                    enabled: e.target.checked,
-                                  })
-                                }
-                                aria-label="Enable parameter"
-                                className="size-4 shrink-0 accent-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                              />
-                              <input
-                                type="text"
-                                value={row.name}
-                                onChange={(e) =>
-                                  onUpdateParam(row.id, {
-                                    name: e.target.value,
-                                  })
-                                }
-                                placeholder="key"
-                                aria-label="Parameter name"
-                                spellCheck={false}
-                                className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                              />
-                              <input
-                                type="text"
-                                value={row.value}
-                                onChange={(e) =>
-                                  onUpdateParam(row.id, {
-                                    value: e.target.value,
-                                  })
-                                }
-                                placeholder="value"
-                                aria-label="Parameter value"
-                                spellCheck={false}
-                                className="h-8 min-w-0 flex-[1.3] rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => onRemoveParam(row.id)}
-                                aria-label="Remove parameter"
-                                title="Remove parameter"
-                                className="flex size-8 shrink-0 items-center justify-center rounded border border-border bg-transparent text-sm text-muted transition-[color,background-color,border-color] duration-120 hover:border-danger/40 hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                              >
-                                ×
-                              </button>
-                            </div>
-                          ))}
-                        </div>
+                        <KeyValueRows
+                          rows={params}
+                          namePlaceholder="param key"
+                          valuePlaceholder="param value"
+                          enableAriaLabel="Enable parameter"
+                          nameAriaLabel="Parameter name"
+                          valueAriaLabel="Parameter value"
+                          removeAriaLabel="Remove parameter"
+                          onAddRow={onAddParam}
+                          onUpdateRow={onUpdateParam}
+                          onRemoveRow={onRemoveParam}
+                        />
                       )}
                     </div>
                   )}
@@ -678,7 +682,7 @@ export function InputPanel({
                   {configTab === "headers" && (
                     <div className="flex flex-col gap-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <span className="text-[11px] font-medium text-muted">
+                        <span className="text-xs font-medium text-muted">
                           {activeHeaderCount > 0
                             ? `Headers (${activeHeaderCount})`
                             : "Headers (optional)"}
@@ -754,7 +758,7 @@ export function InputPanel({
                                 placeholder="Authorization"
                                 aria-label="Header name"
                                 spellCheck={false}
-                                className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                                className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                               />
                               <input
                                 type={row.masked ? "password" : "text"}
@@ -769,7 +773,7 @@ export function InputPanel({
                                 aria-label="Header value"
                                 autoComplete="off"
                                 spellCheck={false}
-                                className="h-8 min-w-0 flex-[1.3] rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                                className="h-8 min-w-0 flex-[1.3] rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                               />
                               <button
                                 type="button"
@@ -800,7 +804,7 @@ export function InputPanel({
                         </div>
                       )}
 
-                      <p className="text-[11px] leading-4 text-muted">
+                      <p className="text-xs leading-4 text-muted">
                         Headers are sent only with this request and never saved
                         to server.
                       </p>
@@ -810,9 +814,31 @@ export function InputPanel({
                   {configTab === "body" && (
                     <div className="flex flex-col gap-2.5">
                       {isBodyDisabled ? (
-                        <p className="rounded border border-dashed border-border bg-bg/60 px-3 py-3 text-center text-xs text-muted">
-                          Request body is disabled for GET and HEAD requests.
-                        </p>
+                        <div className="flex flex-col items-center gap-2.5 rounded border border-dashed border-border bg-bg/60 px-3 py-3 text-center">
+                          <p className="text-xs text-muted">
+                            Request body is disabled for {method}. Switch to{" "}
+                            <span className="font-mono text-fg">POST</span> to
+                            send a form/JSON payload, or use{" "}
+                            <span className="font-medium text-fg">Params</span>{" "}
+                            for URL query parameters.
+                          </p>
+                          <div className="flex flex-wrap items-center justify-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onMethodChange("POST")}
+                              className="h-6 rounded border border-border bg-surface px-2.5 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            >
+                              Switch to POST
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfigTab("params")}
+                              className="h-6 rounded border border-border bg-transparent px-2.5 text-[11px] font-medium text-muted transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            >
+                              Go to Params
+                            </button>
+                          </div>
+                        </div>
                       ) : (
                         <>
                           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -843,13 +869,80 @@ export function InputPanel({
                             </div>
 
                             {bodyMode === "json" && (
-                              <button
-                                type="button"
-                                onClick={handleFormatBodyJson}
-                                className="h-6 rounded border border-border bg-surface px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                              >
-                                Format JSON
-                              </button>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="rounded border border-border bg-bg px-2 py-0.5 font-mono text-[11px] text-muted">
+                                  {hasCustomContentType
+                                    ? "Content-Type from Headers"
+                                    : "application/json (auto)"}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={handleFormatBodyJson}
+                                  className="h-6 rounded border border-border bg-surface px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                                >
+                                  Format JSON
+                                </button>
+                              </div>
+                            )}
+
+                            {bodyMode === "form" && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <div
+                                  role="tablist"
+                                  aria-label="Form editor mode"
+                                  className="inline-flex rounded border border-border bg-bg p-0.5"
+                                >
+                                  <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={!formBulkMode}
+                                    onClick={() => {
+                                      if (formBulkMode) {
+                                        onReplaceFormParams(
+                                          parseFormUrlEncoded(formBulkDraft)
+                                        );
+                                        setFormBulkMode(false);
+                                      }
+                                    }}
+                                    className={`h-5 rounded-sm px-2 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                                      !formBulkMode
+                                        ? "bg-surface-2 text-fg"
+                                        : "text-muted hover:text-fg"
+                                    }`}
+                                  >
+                                    Key-Value
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={formBulkMode}
+                                    onClick={() => {
+                                      if (!formBulkMode) {
+                                        setFormBulkDraft(
+                                          formatFormBulkText(formParams)
+                                        );
+                                        setFormBulkMode(true);
+                                      }
+                                    }}
+                                    className={`h-5 rounded-sm px-2 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                                      formBulkMode
+                                        ? "bg-surface-2 text-fg"
+                                        : "text-muted hover:text-fg"
+                                    }`}
+                                  >
+                                    Bulk edit
+                                  </button>
+                                </div>
+                                {!formBulkMode && (
+                                  <button
+                                    type="button"
+                                    onClick={onAddFormParam}
+                                    className="h-6 rounded border border-border bg-surface px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                                  >
+                                    + Add field
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </div>
 
@@ -857,16 +950,72 @@ export function InputPanel({
                             <p className="rounded border border-dashed border-border bg-bg/60 px-3 py-2.5 text-center text-xs text-muted">
                               No request body will be sent.
                             </p>
+                          ) : bodyMode === "form" ? (
+                            <div className="flex flex-col gap-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <p className="text-xs text-muted">
+                                  Sent in HTTP body as URL-encoded form fields
+                                  (auto-encoded on send).
+                                </p>
+                                <span className="rounded border border-border bg-bg px-2 py-0.5 font-mono text-[11px] text-muted">
+                                  {hasCustomContentType
+                                    ? "Content-Type from Headers"
+                                    : "x-www-form-urlencoded (auto)"}
+                                </span>
+                              </div>
+
+                              {formBulkMode ? (
+                                <div className="flex flex-col gap-1.5">
+                                  <textarea
+                                    value={formBulkDraft}
+                                    onChange={(e) => {
+                                      const nextDraft = e.target.value;
+                                      setFormBulkDraft(nextDraft);
+                                      onReplaceFormParams(
+                                        parseFormUrlEncoded(nextDraft)
+                                      );
+                                    }}
+                                    rows={4}
+                                    spellCheck={false}
+                                    autoCapitalize="off"
+                                    autoCorrect="off"
+                                    aria-label="Bulk edit form fields"
+                                    placeholder={
+                                      "grant_type=client_credentials\nscope=read write"
+                                    }
+                                    className="w-full resize-y rounded border border-border bg-bg p-2.5 font-mono text-xs leading-5 text-fg placeholder:text-muted [tab-size:2] focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                                  />
+                                  <p className="text-xs text-muted">
+                                    One <span className="font-mono text-fg">key=value</span>{" "}
+                                    per line or <span className="font-mono text-fg">&amp;</span>-separated.
+                                    Values are URL-encoded automatically.
+                                  </p>
+                                </div>
+                              ) : formParams.length === 0 ? (
+                                <p className="rounded border border-dashed border-border bg-bg/60 px-3 py-2.5 text-center text-xs text-muted">
+                                  No form fields yet. Add fields here for{" "}
+                                  <span className="font-mono text-fg">
+                                    x-www-form-urlencoded
+                                  </span>{" "}
+                                  POST bodies (use Params for URL query string).
+                                </p>
+                              ) : (
+                                <KeyValueRows
+                                  rows={formParams}
+                                  namePlaceholder="field key"
+                                  valuePlaceholder="field value"
+                                  enableAriaLabel="Enable form field"
+                                  nameAriaLabel="Form field name"
+                                  valueAriaLabel="Form field value"
+                                  removeAriaLabel="Remove form field"
+                                  onAddRow={onAddFormParam}
+                                  onUpdateRow={onUpdateFormParam}
+                                  onRemoveRow={onRemoveFormParam}
+                                />
+                              )}
+                            </div>
                           ) : (
                             <div className="flex flex-col gap-1.5">
-                              {bodyMode === "form" && (
-                                <p className="font-mono text-[11px] text-muted">
-                                  URL-encoded form format:{" "}
-                                  <span className="text-fg">
-                                    key=value&amp;other=123
-                                  </span>
-                                </p>
-                              )}
                               <textarea
                                 value={bodyText}
                                 onChange={(e) => {
@@ -880,23 +1029,19 @@ export function InputPanel({
                                 aria-label={
                                   bodyMode === "json"
                                     ? "JSON request body"
-                                    : bodyMode === "form"
-                                      ? "Form request body"
-                                      : "Raw request body"
+                                    : "Raw request body"
                                 }
                                 placeholder={
                                   bodyMode === "json"
                                     ? '{\n  "name": "Ada"\n}'
-                                    : bodyMode === "form"
-                                      ? "key=value&other=123"
-                                      : "Enter raw request body…"
+                                    : "Enter raw request body…"
                                 }
-                                className="w-full resize-y rounded border border-border bg-bg p-2.5 font-mono text-xs leading-5 text-fg placeholder:text-muted/70 [tab-size:2] focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                                className="w-full resize-y rounded border border-border bg-bg p-2.5 font-mono text-xs leading-5 text-fg placeholder:text-muted [tab-size:2] focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                               />
                               {bodyFormatError && (
                                 <p
                                   role="alert"
-                                  className="text-[11px] text-danger"
+                                  className="text-xs text-danger"
                                 >
                                   {bodyFormatError}
                                 </p>
@@ -1487,7 +1632,7 @@ export function InputPanel({
             value={typeName}
             onChange={(e) => onTypeNameChange(e.target.value)}
             placeholder="Root"
-            className="h-7 w-36 rounded border border-border bg-bg px-2 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 sm:w-40"
+            className="h-7 w-36 rounded border border-border bg-bg px-2 font-mono text-xs text-fg placeholder:text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 sm:w-40"
           />
         </div>
 
@@ -1547,5 +1692,108 @@ export function InputPanel({
         )}
       </div>
     </section>
+  );
+}
+
+type KeyValueRowsProps = {
+  rows: KeyValueEntry[];
+  namePlaceholder: string;
+  valuePlaceholder: string;
+  enableAriaLabel: string;
+  nameAriaLabel: string;
+  valueAriaLabel: string;
+  removeAriaLabel: string;
+  onAddRow: () => void;
+  onUpdateRow: (
+    id: string,
+    patch: Partial<Pick<KeyValueEntry, "name" | "value" | "enabled">>
+  ) => void;
+  onRemoveRow: (id: string) => void;
+};
+
+function KeyValueRows({
+  rows,
+  namePlaceholder,
+  valuePlaceholder,
+  enableAriaLabel,
+  nameAriaLabel,
+  valueAriaLabel,
+  removeAriaLabel,
+  onAddRow,
+  onUpdateRow,
+  onRemoveRow,
+}: KeyValueRowsProps) {
+  const keyInputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
+  const prevLengthRef = useRef<number>(rows.length);
+  const focusNextAddedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (focusNextAddedRef.current && rows.length > prevLengthRef.current) {
+      const lastRow = rows[rows.length - 1];
+      if (lastRow) {
+        keyInputRefs.current.get(lastRow.id)?.focus();
+      }
+      focusNextAddedRef.current = false;
+    }
+    prevLengthRef.current = rows.length;
+  }, [rows]);
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      {rows.map((row, idx) => (
+        <div
+          key={row.id}
+          className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap"
+        >
+          <input
+            type="checkbox"
+            checked={row.enabled}
+            onChange={(e) =>
+              onUpdateRow(row.id, { enabled: e.target.checked })
+            }
+            aria-label={enableAriaLabel}
+            className="size-4 shrink-0 accent-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          />
+          <input
+            ref={(el) => {
+              if (el) keyInputRefs.current.set(row.id, el);
+              else keyInputRefs.current.delete(row.id);
+            }}
+            type="text"
+            value={row.name}
+            onChange={(e) => onUpdateRow(row.id, { name: e.target.value })}
+            placeholder={namePlaceholder}
+            aria-label={nameAriaLabel}
+            spellCheck={false}
+            className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          />
+          <input
+            type="text"
+            value={row.value}
+            onChange={(e) => onUpdateRow(row.id, { value: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && idx === rows.length - 1) {
+                e.preventDefault();
+                focusNextAddedRef.current = true;
+                onAddRow();
+              }
+            }}
+            placeholder={valuePlaceholder}
+            aria-label={valueAriaLabel}
+            spellCheck={false}
+            className="h-8 min-w-0 flex-[1.3] rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          />
+          <button
+            type="button"
+            onClick={() => onRemoveRow(row.id)}
+            aria-label={removeAriaLabel}
+            title={removeAriaLabel}
+            className="flex size-8 shrink-0 items-center justify-center rounded border border-border bg-transparent text-sm text-muted transition-[color,background-color,border-color] duration-120 hover:border-danger/40 hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          >
+            ×
+          </button>
+        </div>
+      ))}
+    </div>
   );
 }

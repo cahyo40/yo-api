@@ -163,7 +163,7 @@ export function OptionsPanel({
                     false
                   );
                 }}
-                className="h-8 w-full rounded border border-border bg-bg px-2 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                className="h-8 w-full rounded border border-border bg-bg px-2 font-mono text-xs text-fg placeholder:text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
               />
             </div>
           );

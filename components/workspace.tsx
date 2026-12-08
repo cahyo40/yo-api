@@ -32,7 +32,9 @@ import {
   buildVarMap,
   findUnresolvedVars,
   interpolateString,
+  parseFormUrlEncoded,
   parseUrlParams,
+  serializeFormUrlEncoded,
   syncUrlWithParams,
 } from "@/lib/env-vars";
 import {
@@ -292,7 +294,7 @@ function SaveRequestModalContent({
                 value={requestName}
                 onChange={(e) => setRequestName(e.target.value)}
                 placeholder="Get users list"
-                className="h-8 w-full rounded border border-border bg-bg px-2.5 text-xs text-fg placeholder:text-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                className="h-8 w-full rounded border border-border bg-bg px-2.5 text-xs text-fg placeholder:text-muted focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
               />
             </div>
 
@@ -338,7 +340,7 @@ function SaveRequestModalContent({
                   value={newFolderName}
                   onChange={(e) => setNewFolderName(e.target.value)}
                   placeholder="API Endpoints"
-                  className="h-8 w-full rounded border border-border bg-bg px-2.5 text-xs text-fg placeholder:text-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                  className="h-8 w-full rounded border border-border bg-bg px-2.5 text-xs text-fg placeholder:text-muted focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                 />
               </div>
             )}
@@ -389,6 +391,7 @@ export function Workspace({ languageCount }: WorkspaceProps) {
   const [headers, setHeaders] = useState<KeyValueEntry[]>([]);
   const [bodyMode, setBodyMode] = useState<BodyMode>("none");
   const [bodyText, setBodyText] = useState<string>("");
+  const [formParams, setFormParams] = useState<KeyValueEntry[]>([]);
   const [response, setResponse] = useState<RemoteResponseMetadata | null>(null);
   const [baselineJson, setBaselineJson] = useState<string | null>(null);
 
@@ -459,10 +462,18 @@ export function Workspace({ languageCount }: WorkspaceProps) {
       }
     }
     if (bodyMode !== "none" && method !== "GET" && method !== "HEAD") {
-      inputs.push(bodyText);
+      if (bodyMode === "form") {
+        for (const f of formParams) {
+          if (f.enabled) {
+            inputs.push(f.name, f.value);
+          }
+        }
+      } else {
+        inputs.push(bodyText);
+      }
     }
     return findUnresolvedVars(inputs, varMap);
-  }, [url, params, headers, bodyMode, method, bodyText, varMap]);
+  }, [url, params, headers, bodyMode, method, bodyText, formParams, varMap]);
 
   const totalSavedRequests = useMemo(
     () => collections.reduce((sum, folder) => sum + folder.items.length, 0),
@@ -540,6 +551,7 @@ export function Workspace({ languageCount }: WorkspaceProps) {
         headers: KeyValueEntry[];
         bodyMode: BodyMode;
         bodyText: string;
+        formParams?: KeyValueEntry[];
       }
     ) => {
       abortControllerRef.current?.abort();
@@ -591,6 +603,9 @@ export function Workspace({ languageCount }: WorkspaceProps) {
           headers: cloneKeyValueEntries(rawSnapshot.headers),
           bodyMode: rawSnapshot.bodyMode,
           bodyText: rawSnapshot.bodyText,
+          ...(rawSnapshot.formParams
+            ? { formParams: cloneKeyValueEntries(rawSnapshot.formParams) }
+            : {}),
         });
         setHistory(nextHistory);
 
@@ -1008,6 +1023,36 @@ export function Workspace({ languageCount }: WorkspaceProps) {
     setUrl(syncUrlWithParams(url, nextParams));
   }
 
+  // Body Form (x-www-form-urlencoded) CRUD
+  function handleAddFormParam() {
+    setFormParams((prev) => [
+      ...prev,
+      { id: makeClientId("form"), name: "", value: "", enabled: true },
+    ]);
+  }
+
+  function handleUpdateFormParam(
+    id: string,
+    patch: Partial<Pick<KeyValueEntry, "name" | "value" | "enabled">>
+  ) {
+    setFormParams((prev) =>
+      prev.map((f) => (f.id === id ? { ...f, ...patch } : f))
+    );
+  }
+
+  function handleRemoveFormParam(id: string) {
+    setFormParams((prev) => prev.filter((f) => f.id !== id));
+  }
+
+  function handleReplaceFormParams(entries: KeyValueEntry[]) {
+    setFormParams(
+      entries.map((entry) => ({
+        ...entry,
+        id: makeClientId("form"),
+      }))
+    );
+  }
+
   // Headers CRUD
   function handleAddHeader(preset?: "bearer" | "basic" | "apikey") {
     if (headers.length >= MAX_DRAFT_HEADERS) return;
@@ -1150,17 +1195,21 @@ export function Workspace({ languageCount }: WorkspaceProps) {
     let resolvedBody: string | undefined;
 
     if (canHaveBody) {
-      const interpolatedBody = interpolateString(bodyText, varMap);
-      if (bodyMode === "json" && interpolatedBody.trim().length > 0) {
-        try {
-          JSON.parse(interpolatedBody);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : "Syntax error";
-          setInputError(`Invalid request JSON body: ${msg}`);
-          return;
+      if (bodyMode === "form") {
+        resolvedBody = serializeFormUrlEncoded(formParams, varMap);
+      } else {
+        const interpolatedBody = interpolateString(bodyText, varMap);
+        if (bodyMode === "json" && interpolatedBody.trim().length > 0) {
+          try {
+            JSON.parse(interpolatedBody);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "Syntax error";
+            setInputError(`Invalid request JSON body: ${msg}`);
+            return;
+          }
         }
+        resolvedBody = interpolatedBody;
       }
-      resolvedBody = interpolatedBody;
 
       const hasContentType = resolvedHeaders.some(
         (h) => h.name.toLowerCase() === "content-type"
@@ -1190,6 +1239,8 @@ export function Workspace({ languageCount }: WorkspaceProps) {
     setInputError(null);
     const targetExt = activeLanguage?.extension ?? extension;
     const safeType = typeName.length > 0 ? typeName : DEFAULT_TYPE_NAME;
+    const serializedFormSnapshot =
+      bodyMode === "form" ? serializeFormUrlEncoded(formParams) : bodyText;
 
     void runRemoteRequest(
       {
@@ -1208,7 +1259,8 @@ export function Workspace({ languageCount }: WorkspaceProps) {
         params,
         headers,
         bodyMode,
-        bodyText,
+        bodyText: serializedFormSnapshot,
+        ...(bodyMode === "form" ? { formParams } : {}),
       }
     );
   }
@@ -1262,7 +1314,18 @@ export function Workspace({ languageCount }: WorkspaceProps) {
       setParams(parsedParams);
       setHeaders(parsedHeaders);
       setBodyMode(parsed.bodyMode);
-      setBodyText(parsed.bodyText);
+      if (parsed.bodyMode === "form") {
+        setFormParams(
+          parseFormUrlEncoded(parsed.bodyText).map((entry) => ({
+            ...entry,
+            id: makeClientId("form"),
+          }))
+        );
+        setBodyText("");
+      } else {
+        setBodyText(parsed.bodyText);
+        setFormParams([]);
+      }
       setResponse(null);
       setBaselineJson(null);
       setInputError(null);
@@ -1281,7 +1344,8 @@ export function Workspace({ languageCount }: WorkspaceProps) {
       url: url.trim(),
       headers,
       bodyMode,
-      bodyText,
+      bodyText:
+        bodyMode === "form" ? serializeFormUrlEncoded(formParams) : bodyText,
     });
 
     if (
@@ -1366,7 +1430,20 @@ export function Workspace({ languageCount }: WorkspaceProps) {
     );
     setHeaders(cloneKeyValueEntries(req.headers));
     setBodyMode(req.bodyMode);
-    setBodyText(req.bodyText);
+    if (req.bodyMode === "form") {
+      const rows =
+        req.formParams && req.formParams.length > 0
+          ? cloneKeyValueEntries(req.formParams)
+          : parseFormUrlEncoded(req.bodyText).map((entry) => ({
+              ...entry,
+              id: makeClientId("form"),
+            }));
+      setFormParams(rows);
+      setBodyText("");
+    } else {
+      setBodyText(req.bodyText);
+      setFormParams([]);
+    }
 
     const matchedLang = languages.find((l) => l.id === req.targetLang);
     if (matchedLang) {
@@ -1398,7 +1475,20 @@ export function Workspace({ languageCount }: WorkspaceProps) {
     );
     setHeaders(cloneKeyValueEntries(item.headers));
     setBodyMode(item.bodyMode);
-    setBodyText(item.bodyText);
+    if (item.bodyMode === "form") {
+      const rows =
+        item.formParams && item.formParams.length > 0
+          ? cloneKeyValueEntries(item.formParams)
+          : parseFormUrlEncoded(item.bodyText).map((entry) => ({
+              ...entry,
+              id: makeClientId("form"),
+            }));
+      setFormParams(rows);
+      setBodyText("");
+    } else {
+      setBodyText(item.bodyText);
+      setFormParams([]);
+    }
     setResponse(null);
     setBaselineJson(null);
     setCode("");
@@ -1498,7 +1588,11 @@ export function Workspace({ languageCount }: WorkspaceProps) {
       params: cloneKeyValueEntries(params),
       headers: cloneKeyValueEntries(headers),
       bodyMode,
-      bodyText,
+      bodyText:
+        bodyMode === "form" ? serializeFormUrlEncoded(formParams) : bodyText,
+      ...(bodyMode === "form"
+        ? { formParams: cloneKeyValueEntries(formParams) }
+        : {}),
       targetLang: lang,
       typeName: effectiveTypeName,
       options: { ...options },
@@ -1776,6 +1870,11 @@ export function Workspace({ languageCount }: WorkspaceProps) {
           onBodyModeChange={setBodyMode}
           bodyText={bodyText}
           onBodyTextChange={setBodyText}
+          formParams={formParams}
+          onAddFormParam={handleAddFormParam}
+          onUpdateFormParam={handleUpdateFormParam}
+          onRemoveFormParam={handleRemoveFormParam}
+          onReplaceFormParams={handleReplaceFormParams}
           unresolvedVars={unresolvedVars}
           onOpenEnvModal={() => setEnvModalOpen(true)}
           onOpenCurlModal={() => setCurlModalOpen(true)}
@@ -1881,11 +1980,11 @@ export function Workspace({ languageCount }: WorkspaceProps) {
         />
       </main>
 
-      <footer className="flex h-8 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-3 text-[11px] text-muted sm:px-4">
+      <footer className="flex h-8 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-3 text-xs text-muted sm:px-4">
         <span>
           Built by <span className="font-medium text-fg">YoDev</span>
         </span>
-        <span className="font-mono text-[10px] text-muted/80">
+        <span className="font-mono text-xs text-muted">
           REST · cURL · 27 targets
         </span>
       </footer>

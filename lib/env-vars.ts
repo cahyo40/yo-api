@@ -149,3 +149,102 @@ export function syncUrlWithParams(rawUrl: string, params: KeyValueEntry[]): stri
 
   return `${base}?${queryPairs.join("&")}${hash}`;
 }
+
+/**
+ * Parses either `key=value&other=123` or newline-separated `key=value` bulk lines
+ * into `KeyValueEntry[]` while preserving `{{var}}` template tokens.
+ */
+export function parseFormUrlEncoded(raw: string): KeyValueEntry[] {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return [];
+  }
+
+  const isMultiline = trimmed.includes("\n");
+  if (isMultiline) {
+    const entries: KeyValueEntry[] = [];
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("#"));
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const eqIdx = line.indexOf("=");
+      const name = (eqIdx === -1 ? line : line.slice(0, eqIdx)).trim();
+      const value = eqIdx === -1 ? "" : line.slice(eqIdx + 1);
+      entries.push({
+        id: `form-${i}`,
+        name,
+        value,
+        enabled: true,
+      });
+    }
+    return entries;
+  }
+
+  const rawSegments = trimmed.split("&");
+  const entries: KeyValueEntry[] = [];
+  for (let i = 0; i < rawSegments.length; i++) {
+    const seg = rawSegments[i];
+    if (!seg) continue;
+
+    const eqIdx = seg.indexOf("=");
+    const rawName = eqIdx === -1 ? seg : seg.slice(0, eqIdx);
+    const rawValue = eqIdx === -1 ? "" : seg.slice(eqIdx + 1);
+    const name = safeDecodeQueryComponent(rawName);
+    const value = safeDecodeQueryComponent(rawValue);
+
+    entries.push({
+      id: `form-${i}`,
+      name,
+      value,
+      enabled: true,
+    });
+  }
+
+  return entries;
+}
+
+/**
+ * Serializes enabled `KeyValueEntry` rows into `application/x-www-form-urlencoded` text.
+ * When `vars` is supplied, resolves `{{var}}` tokens first and RFC-encodes via `URLSearchParams`.
+ * When `vars` is omitted (for storage/cURL preview), preserves `{{var}}` tokens unencoded.
+ */
+export function serializeFormUrlEncoded(
+  entries: KeyValueEntry[],
+  vars?: Record<string, string>
+): string {
+  if (vars) {
+    const search = new URLSearchParams();
+    for (const entry of entries) {
+      if (!entry.enabled) continue;
+      const resolvedName = interpolateString(entry.name, vars).trim();
+      if (!resolvedName) continue;
+      const resolvedValue = interpolateString(entry.value, vars);
+      search.append(resolvedName, resolvedValue);
+    }
+    return search.toString();
+  }
+
+  const pairs: string[] = [];
+  for (const entry of entries) {
+    if (!entry.enabled) continue;
+    const trimmedName = entry.name.trim();
+    if (!trimmedName) continue;
+    const encodedName = encodeQueryPreservingVars(trimmedName);
+    const encodedValue = encodeQueryPreservingVars(entry.value);
+    pairs.push(`${encodedName}=${encodedValue}`);
+  }
+  return pairs.join("&");
+}
+
+/**
+ * Formats form key-value entries as one `key=value` pair per line for Bulk Edit mode.
+ */
+export function formatFormBulkText(entries: KeyValueEntry[]): string {
+  return entries
+    .filter((entry) => entry.enabled && (entry.name.trim().length > 0 || entry.value.length > 0))
+    .map((entry) => `${entry.name}=${entry.value}`)
+    .join("\n");
+}

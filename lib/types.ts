@@ -109,6 +109,7 @@ export type SavedRequest = {
   headers: KeyValueEntry[];
   bodyMode: BodyMode;
   bodyText: string;
+  formParams?: KeyValueEntry[];
   targetLang: string;
   typeName: string;
   options: Record<string, boolean | string>;
@@ -134,6 +135,7 @@ export type RequestHistoryItem = {
   headers: KeyValueEntry[];
   bodyMode: BodyMode;
   bodyText: string;
+  formParams?: KeyValueEntry[];
 };
 
 export type EnvironmentVariable = {

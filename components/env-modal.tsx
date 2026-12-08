@@ -220,7 +220,7 @@ function EnvModalContent({
                   value={newEnvName}
                   onChange={(e) => setNewEnvName(e.target.value)}
                   placeholder="Production"
-                  className="h-7 min-w-0 flex-1 rounded border border-border bg-bg px-2 text-xs text-fg placeholder:text-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                  className="h-7 min-w-0 flex-1 rounded border border-border bg-bg px-2 text-xs text-fg placeholder:text-muted focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                 />
                 <button
                   type="submit"
@@ -449,7 +449,7 @@ function SelectedEnvEditor({
                   placeholder="BASE_URL"
                   aria-label="Variable key"
                   spellCheck={false}
-                  className="h-7 w-32 shrink-0 rounded border border-border bg-bg px-2 font-mono text-xs text-fg placeholder:text-muted/50 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                  className="h-7 w-32 shrink-0 rounded border border-border bg-bg px-2 font-mono text-xs text-fg placeholder:text-muted focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                 />
                 <div className="relative flex min-w-0 flex-1 items-center">
                   <input
@@ -461,7 +461,7 @@ function SelectedEnvEditor({
                     placeholder="https://api.example.com"
                     aria-label="Variable value"
                     spellCheck={false}
-                    className="h-7 w-full rounded border border-border bg-bg pr-7 pl-2 font-mono text-xs text-fg placeholder:text-muted/50 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                    className="h-7 w-full rounded border border-border bg-bg pr-7 pl-2 font-mono text-xs text-fg placeholder:text-muted focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                   />
                   {item.secret && (
                     <button

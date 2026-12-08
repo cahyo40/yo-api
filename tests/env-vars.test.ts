@@ -4,8 +4,11 @@ import {
   VAR_TOKEN_REGEX,
   buildVarMap,
   findUnresolvedVars,
+  formatFormBulkText,
   interpolateString,
+  parseFormUrlEncoded,
   parseUrlParams,
+  serializeFormUrlEncoded,
   syncUrlWithParams,
 } from "../lib/env-vars.ts";
 import type { EnvironmentVariable, KeyValueEntry } from "../lib/types.ts";
@@ -77,4 +80,47 @@ test("ENV-06: syncUrlWithParams updates query string while preserving {{var}} to
     { id: "1", name: "a", value: "1", enabled: false },
   ]);
   assert.equal(cleared, "https://api.test/users");
+});
+
+test("ENV-07: parseFormUrlEncoded & serializeFormUrlEncoded handle Postman rows, bulk lines, and encoding", () => {
+  const fromQuery = parseFormUrlEncoded("grant_type=client_credentials&scope=read%20write&cb={{baseUrl}}/cb");
+  assert.deepEqual(
+    fromQuery.map(({ name, value, enabled }) => ({ name, value, enabled })),
+    [
+      { name: "grant_type", value: "client_credentials", enabled: true },
+      { name: "scope", value: "read write", enabled: true },
+      { name: "cb", value: "{{baseUrl}}/cb", enabled: true },
+    ]
+  );
+
+  const fromBulk = parseFormUrlEncoded("# comment\nemail=ada+test@example.com\nnote=hello & bye\n");
+  assert.deepEqual(
+    fromBulk.map(({ name, value }) => ({ name, value })),
+    [
+      { name: "email", value: "ada+test@example.com" },
+      { name: "note", value: "hello & bye" },
+    ]
+  );
+
+  const entries: KeyValueEntry[] = [
+    { id: "1", name: "redirect_uri", value: "{{baseUrl}}/cb?a=1&b=2", enabled: true },
+    { id: "2", name: "note", value: "100% + free", enabled: true },
+    { id: "3", name: "muted", value: "skip", enabled: false },
+  ];
+
+  // With vars -> interpolates & encodes via URLSearchParams so & and + cannot corrupt boundaries
+  const encodedForSend = serializeFormUrlEncoded(entries, { baseUrl: "https://app.test" });
+  assert.equal(
+    encodedForSend,
+    "redirect_uri=https%3A%2F%2Fapp.test%2Fcb%3Fa%3D1%26b%3D2&note=100%25+%2B+free"
+  );
+
+  // Without vars -> preserves {{var}} token for cURL / storage preview
+  const preview = serializeFormUrlEncoded(entries);
+  assert.match(preview, /^redirect_uri=\{\{baseUrl\}\}%2Fcb%3Fa%3D1%26b%3D2&note=100%25%20%2B%20free$/);
+
+  assert.equal(
+    formatFormBulkText(entries),
+    "redirect_uri={{baseUrl}}/cb?a=1&b=2\nnote=100% + free"
+  );
 });
