@@ -1,18 +1,36 @@
 import dns from "node:dns";
-import http, { type IncomingMessage } from "node:http";
+import http, { type IncomingHttpHeaders } from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { Transform, type Readable } from "node:stream";
 import zlib from "node:zlib";
-import type { UrlHeaderEntry } from "./types.ts";
+import type {
+  HttpMethod,
+  RemoteResponseMetadata,
+  UrlHeaderEntry,
+} from "./types.ts";
 
 export const MAX_URL_LENGTH = 2048;
 export const MAX_REMOTE_RESPONSE_BYTES = 2_000_000;
+export const MAX_REQUEST_BODY_BYTES = 1_048_576;
 export const REMOTE_TIMEOUT_MS = 10_000;
 export const MAX_REDIRECTS = 3;
 export const MAX_REMOTE_HEADERS = 10;
 export const MAX_HEADER_NAME_LENGTH = 128;
 export const MAX_HEADER_VALUE_LENGTH = 4_096;
+
+export const ALLOWED_HTTP_METHODS: readonly HttpMethod[] = [
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "HEAD",
+  "OPTIONS",
+];
+
+const ALLOWED_HTTP_METHOD_SET = new Set<string>(ALLOWED_HTTP_METHODS);
+const REDIRECT_GET_SWITCH_METHODS = new Set<HttpMethod>(["POST", "PUT", "PATCH"]);
 
 const HEADER_NAME_REGEX = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
 
@@ -48,11 +66,39 @@ export type LookupRecord = {
   family: 4 | 6;
 };
 
+export type RemoteIncomingResponse = Readable & {
+  statusCode?: number;
+  statusMessage?: string;
+  headers: IncomingHttpHeaders;
+};
+
+export type RemoteRequestArgs = {
+  url: URL;
+  cleanHost: string;
+  pinned: LookupRecord;
+  method: HttpMethod;
+  headers: Record<string, string>;
+  bodyBuffer?: Buffer;
+  signal: AbortSignal;
+};
+
 export type RemoteFetchDeps = {
   lookup?: (hostname: string) => Promise<LookupRecord[]>;
   now?: () => number;
   customHeaders?: UrlHeaderEntry[];
+  requestFn?: (args: RemoteRequestArgs) => Promise<RemoteIncomingResponse>;
 };
+
+export function validateHttpMethod(raw: unknown): HttpMethod {
+  if (typeof raw !== "string") {
+    throw new RemoteError("Unsupported HTTP method.", 400);
+  }
+  const normalized = raw.trim().toUpperCase();
+  if (!ALLOWED_HTTP_METHOD_SET.has(normalized)) {
+    throw new RemoteError("Unsupported HTTP method.", 400);
+  }
+  return normalized as HttpMethod;
+}
 
 export function validateRemoteHeaders(rawHeaders: unknown): UrlHeaderEntry[] {
   if (rawHeaders === undefined) {
@@ -315,12 +361,12 @@ export function parseAndValidateUrl(rawUrl: string): URL {
   return parsed;
 }
 
-export async function readLimitedJsonStream(
+export async function readLimitedTextStream(
   stream: Readable,
   contentEncodingHeader: string | undefined,
   contentLengthHeader: string | undefined,
   signal?: AbortSignal
-): Promise<string> {
+): Promise<{ bodyText: string; sizeBytes: number }> {
   if (contentLengthHeader) {
     const len = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(len) && len > MAX_REMOTE_RESPONSE_BYTES) {
@@ -428,18 +474,37 @@ export async function readLimitedJsonStream(
     signal?.removeEventListener("abort", onAbort);
   }
 
-  const rawText = Buffer.concat(chunks).toString("utf8");
-  if (rawText.trim().length === 0) {
+  const buffer = Buffer.concat(chunks);
+  return {
+    bodyText: buffer.toString("utf8"),
+    sizeBytes: buffer.byteLength,
+  };
+}
+
+export async function readLimitedJsonStream(
+  stream: Readable,
+  contentEncodingHeader: string | undefined,
+  contentLengthHeader: string | undefined,
+  signal?: AbortSignal
+): Promise<string> {
+  const { bodyText } = await readLimitedTextStream(
+    stream,
+    contentEncodingHeader,
+    contentLengthHeader,
+    signal
+  );
+
+  if (bodyText.trim().length === 0) {
     throw new RemoteError("Endpoint response is not valid JSON.", 422);
   }
 
   try {
-    JSON.parse(rawText);
+    JSON.parse(bodyText);
   } catch {
     throw new RemoteError("Endpoint response is not valid JSON.", 422);
   }
 
-  return rawText;
+  return bodyText;
 }
 
 async function defaultLookup(hostname: string): Promise<LookupRecord[]> {
@@ -454,12 +519,17 @@ async function defaultLookup(hostname: string): Promise<LookupRecord[]> {
 }
 
 function performPinnedRequest(
-  parsedUrl: URL,
-  cleanHost: string,
-  pinned: LookupRecord,
-  headers: Record<string, string>,
-  signal: AbortSignal
-): Promise<IncomingMessage> {
+  args: RemoteRequestArgs
+): Promise<RemoteIncomingResponse> {
+  const {
+    url: parsedUrl,
+    cleanHost,
+    pinned,
+    method,
+    headers,
+    bodyBuffer,
+    signal,
+  } = args;
   const isHttps = parsedUrl.protocol === "https:";
   const transport = isHttps ? https : http;
 
@@ -471,17 +541,22 @@ function performPinnedRequest(
     callback(null, pinned.address, pinned.family);
   };
 
+  const finalHeaders: Record<string, string> = { ...headers };
+  if (bodyBuffer !== undefined) {
+    finalHeaders["content-length"] = String(bodyBuffer.byteLength);
+  }
+
   const reqOptions: https.RequestOptions & { autoSelectFamily?: boolean } = {
     protocol: parsedUrl.protocol,
     hostname: cleanHost,
     port: isHttps ? 443 : 80,
     path: `${parsedUrl.pathname}${parsedUrl.search}`,
-    method: "GET",
+    method,
     agent: false,
     lookup: pinnedLookup,
     autoSelectFamily: false,
     signal,
-    headers,
+    headers: finalHeaders,
     ...(isHttps
       ? {
           rejectUnauthorized: true,
@@ -490,7 +565,7 @@ function performPinnedRequest(
       : {}),
   };
 
-  return new Promise<IncomingMessage>((resolve, reject) => {
+  return new Promise<RemoteIncomingResponse>((resolve, reject) => {
     const req = transport.request(reqOptions, (res) => {
       resolve(res);
     });
@@ -508,17 +583,219 @@ function performPinnedRequest(
       reject(new RemoteError("Could not connect to the endpoint.", 502));
     });
 
-    req.end();
+    if (bodyBuffer !== undefined) {
+      req.end(bodyBuffer);
+    } else {
+      req.end();
+    }
   });
 }
 
-export async function fetchJsonFromUrl(
-  rawUrl: string,
+function normalizeResponseHeaders(
+  rawHeaders: IncomingHttpHeaders
+): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (value === undefined) continue;
+    const lowerKey = key.toLowerCase();
+    if (lowerKey === "set-cookie") {
+      normalized[lowerKey] = "[redacted]";
+    } else if (Array.isArray(value)) {
+      normalized[lowerKey] = value.join(", ");
+    } else {
+      normalized[lowerKey] = value;
+    }
+  }
+  return normalized;
+}
+
+function tryParseJson(text: string): boolean {
+  if (text.trim().length === 0) return false;
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolvePinnedRecord(
+  cleanHost: string,
+  lookupFn: (hostname: string) => Promise<LookupRecord[]>
+): Promise<LookupRecord> {
+  const ipFamily = net.isIP(cleanHost);
+  if (ipFamily !== 0) {
+    return { address: cleanHost, family: ipFamily === 6 ? 6 : 4 };
+  }
+
+  let records: LookupRecord[];
+  try {
+    records = await lookupFn(cleanHost);
+  } catch {
+    throw new RemoteError("Could not resolve endpoint hostname.", 422);
+  }
+
+  if (!records || records.length === 0) {
+    throw new RemoteError("Could not resolve endpoint hostname.", 422);
+  }
+
+  for (const rec of records) {
+    if (!isPublicIp(rec.address)) {
+      throw new RemoteError("Private or restricted address is blocked.", 400);
+    }
+  }
+
+  return records[0];
+}
+
+async function runPinnedRedirectLoop(options: {
+  initialMethod: HttpMethod;
+  rawUrl: string;
+  initialBodyBuffer?: Buffer;
+  customHeaders: UrlHeaderEntry[];
+  lookupFn: (hostname: string) => Promise<LookupRecord[]>;
+  nowFn: () => number;
+  requestFn: (args: RemoteRequestArgs) => Promise<RemoteIncomingResponse>;
+  signal: AbortSignal;
+  deadline: number;
+}): Promise<{ res: RemoteIncomingResponse; finalMethod: HttpMethod }> {
+  const {
+    customHeaders,
+    lookupFn,
+    nowFn,
+    requestFn,
+    signal,
+    deadline,
+  } = options;
+
+  let currentMethod = options.initialMethod;
+  let currentUrlStr = options.rawUrl;
+  let currentBodyBuffer = options.initialBodyBuffer;
+  let redirectCount = 0;
+  let initialOrigin: string | null = null;
+  let allowCustomHeaders = true;
+
+  while (true) {
+    if (nowFn() >= deadline || signal.aborted) {
+      throw new RemoteError(
+        "Endpoint request timed out after 10 seconds.",
+        504
+      );
+    }
+
+    const parsedUrl = parseAndValidateUrl(currentUrlStr);
+    if (initialOrigin === null) {
+      initialOrigin = parsedUrl.origin;
+    } else if (parsedUrl.origin !== initialOrigin) {
+      allowCustomHeaders = false;
+    }
+
+    const cleanHost = normalizeHostname(parsedUrl.hostname);
+    const pinned = await resolvePinnedRecord(cleanHost, lookupFn);
+
+    if (nowFn() >= deadline || signal.aborted) {
+      throw new RemoteError(
+        "Endpoint request timed out after 10 seconds.",
+        504
+      );
+    }
+
+    const outboundHeaders: Record<string, string> = {};
+    if (allowCustomHeaders) {
+      for (const h of customHeaders) {
+        outboundHeaders[h.name] = h.value;
+      }
+    }
+    if (!outboundHeaders["accept"] && !outboundHeaders["Accept"]) {
+      outboundHeaders["accept"] =
+        "application/json, text/plain;q=0.9, */*;q=0.5";
+    }
+    outboundHeaders["accept-encoding"] = "identity";
+    outboundHeaders["user-agent"] = "yoapi/1.0";
+
+    const res = await requestFn({
+      url: parsedUrl,
+      cleanHost,
+      pinned,
+      method: currentMethod,
+      headers: outboundHeaders,
+      bodyBuffer: currentBodyBuffer,
+      signal,
+    });
+
+    const status = res.statusCode ?? 0;
+
+    if (REDIRECT_STATUSES.has(status)) {
+      res.resume();
+      res.destroy();
+
+      if (redirectCount >= MAX_REDIRECTS) {
+        throw new RemoteError("Too many redirects (maximum 3).", 422);
+      }
+
+      const location = res.headers.location;
+      if (typeof location !== "string" || location.trim().length === 0) {
+        throw new RemoteError("Endpoint returned an invalid redirect.", 422);
+      }
+
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, parsedUrl).toString();
+      } catch {
+        throw new RemoteError("Endpoint returned an invalid redirect.", 422);
+      }
+
+      if (
+        (status === 301 || status === 302 || status === 303) &&
+        REDIRECT_GET_SWITCH_METHODS.has(currentMethod)
+      ) {
+        currentMethod = "GET";
+        currentBodyBuffer = undefined;
+      }
+
+      redirectCount += 1;
+      currentUrlStr = nextUrl;
+      continue;
+    }
+
+    return { res, finalMethod: currentMethod };
+  }
+}
+
+export async function executeRemoteRequest(
+  input: { method: HttpMethod; url: string; body?: string },
   deps?: RemoteFetchDeps
-): Promise<string> {
+): Promise<RemoteResponseMetadata> {
+  const method = validateHttpMethod(input.method);
   const customHeaders = validateRemoteHeaders(deps?.customHeaders);
+
+  if (input.body !== undefined && typeof input.body !== "string") {
+    throw new RemoteError("Invalid request body.", 400);
+  }
+
+  if (
+    (method === "GET" || method === "HEAD") &&
+    input.body !== undefined &&
+    input.body.length > 0
+  ) {
+    throw new RemoteError(
+      "Request body is not allowed for GET or HEAD requests.",
+      400
+    );
+  }
+
+  let bodyBuffer: Buffer | undefined;
+  if (input.body !== undefined && input.body.length > 0) {
+    const byteLength = Buffer.byteLength(input.body, "utf8");
+    if (byteLength > MAX_REQUEST_BODY_BYTES) {
+      throw new RemoteError("Request body exceeds the 1 MB limit.", 413);
+    }
+    bodyBuffer = Buffer.from(input.body, "utf8");
+  }
+
   const lookupFn = deps?.lookup ?? defaultLookup;
   const nowFn = deps?.now ?? Date.now;
+  const requestFn = deps?.requestFn ?? performPinnedRequest;
 
   const startTime = nowFn();
   const deadline = startTime + REMOTE_TIMEOUT_MS;
@@ -528,128 +805,119 @@ export async function fetchJsonFromUrl(
   }, REMOTE_TIMEOUT_MS);
 
   try {
-    let currentUrlStr = rawUrl;
-    let redirectCount = 0;
-    let initialOrigin: string | null = null;
+    const { res, finalMethod } = await runPinnedRedirectLoop({
+      initialMethod: method,
+      rawUrl: input.url,
+      initialBodyBuffer: bodyBuffer,
+      customHeaders,
+      lookupFn,
+      nowFn,
+      requestFn,
+      signal: abortController.signal,
+      deadline,
+    });
 
-    while (true) {
-      if (nowFn() >= deadline || abortController.signal.aborted) {
-        throw new RemoteError(
-          "Endpoint request timed out after 10 seconds.",
-          504
-        );
-      }
+    const status = res.statusCode ?? 0;
+    const statusText = res.statusMessage ?? "";
+    const headers = normalizeResponseHeaders(res.headers);
 
-      const parsedUrl = parseAndValidateUrl(currentUrlStr);
-      if (initialOrigin === null) {
-        initialOrigin = parsedUrl.origin;
-      }
-
-      const cleanHost = normalizeHostname(parsedUrl.hostname);
-      const ipFamily = net.isIP(cleanHost);
-      let pinned: LookupRecord;
-
-      if (ipFamily !== 0) {
-        pinned = { address: cleanHost, family: ipFamily === 6 ? 6 : 4 };
-      } else {
-        let records: LookupRecord[];
-        try {
-          records = await lookupFn(cleanHost);
-        } catch {
-          throw new RemoteError("Could not resolve endpoint hostname.", 422);
-        }
-
-        if (!records || records.length === 0) {
-          throw new RemoteError("Could not resolve endpoint hostname.", 422);
-        }
-
-        for (const rec of records) {
-          if (!isPublicIp(rec.address)) {
-            throw new RemoteError(
-              "Private or restricted address is blocked.",
-              400
-            );
-          }
-        }
-
-        pinned = records[0];
-      }
-
-      if (nowFn() >= deadline || abortController.signal.aborted) {
-        throw new RemoteError(
-          "Endpoint request timed out after 10 seconds.",
-          504
-        );
-      }
-
-      const outboundHeaders: Record<string, string> = {};
-      if (parsedUrl.origin === initialOrigin) {
-        for (const h of customHeaders) {
-          outboundHeaders[h.name] = h.value;
-        }
-      }
-      outboundHeaders["accept"] =
-        "application/json, text/plain;q=0.9, */*;q=0.5";
-      outboundHeaders["accept-encoding"] = "identity";
-      outboundHeaders["user-agent"] = "yoapi/1.0";
-
-      const res = await performPinnedRequest(
-        parsedUrl,
-        cleanHost,
-        pinned,
-        outboundHeaders,
-        abortController.signal
-      );
-
-      const status = res.statusCode ?? 0;
-
-      if (REDIRECT_STATUSES.has(status)) {
-        res.resume();
-        res.destroy();
-
-        if (redirectCount >= MAX_REDIRECTS) {
-          throw new RemoteError("Too many redirects (maximum 3).", 422);
-        }
-
-        const location = res.headers.location;
-        if (typeof location !== "string" || location.trim().length === 0) {
-          throw new RemoteError("Endpoint returned an invalid redirect.", 422);
-        }
-
-        let nextUrl: string;
-        try {
-          nextUrl = new URL(location, parsedUrl).toString();
-        } catch {
-          throw new RemoteError("Endpoint returned an invalid redirect.", 422);
-        }
-
-        redirectCount += 1;
-        currentUrlStr = nextUrl;
-        continue;
-      }
-
-      if (status < 200 || status >= 300) {
-        res.resume();
-        res.destroy();
-        throw new RemoteError(`Endpoint responded with HTTP ${status}.`, 422);
-      }
-
-      const contentEncoding =
-        typeof res.headers["content-encoding"] === "string"
-          ? res.headers["content-encoding"]
-          : undefined;
-      const contentLength =
-        typeof res.headers["content-length"] === "string"
-          ? res.headers["content-length"]
-          : undefined;
-
-      return await readLimitedJsonStream(
-        res,
-        contentEncoding,
-        contentLength,
-        abortController.signal
-      );
+    if (finalMethod === "HEAD" || status === 204 || status === 304) {
+      res.resume();
+      res.destroy();
+      const durationMs = Math.max(0, Math.round(nowFn() - startTime));
+      return {
+        status,
+        statusText,
+        durationMs,
+        sizeBytes: 0,
+        headers,
+        bodyText: "",
+        isJson: false,
+      };
     }
+
+    const contentEncoding =
+      typeof res.headers["content-encoding"] === "string"
+        ? res.headers["content-encoding"]
+        : undefined;
+    const contentLength =
+      typeof res.headers["content-length"] === "string"
+        ? res.headers["content-length"]
+        : undefined;
+
+    const { bodyText, sizeBytes } = await readLimitedTextStream(
+      res,
+      contentEncoding,
+      contentLength,
+      abortController.signal
+    );
+
+    const durationMs = Math.max(0, Math.round(nowFn() - startTime));
+
+    return {
+      status,
+      statusText,
+      durationMs,
+      sizeBytes,
+      headers,
+      bodyText,
+      isJson: tryParseJson(bodyText),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchJsonFromUrl(
+  rawUrl: string,
+  deps?: RemoteFetchDeps
+): Promise<string> {
+  const customHeaders = validateRemoteHeaders(deps?.customHeaders);
+  const lookupFn = deps?.lookup ?? defaultLookup;
+  const nowFn = deps?.now ?? Date.now;
+  const requestFn = deps?.requestFn ?? performPinnedRequest;
+
+  const startTime = nowFn();
+  const deadline = startTime + REMOTE_TIMEOUT_MS;
+  const abortController = new AbortController();
+  const timer = setTimeout(() => {
+    abortController.abort();
+  }, REMOTE_TIMEOUT_MS);
+
+  try {
+    const { res } = await runPinnedRedirectLoop({
+      initialMethod: "GET",
+      rawUrl,
+      customHeaders,
+      lookupFn,
+      nowFn,
+      requestFn,
+      signal: abortController.signal,
+      deadline,
+    });
+
+    const status = res.statusCode ?? 0;
+    if (status < 200 || status >= 300) {
+      res.resume();
+      res.destroy();
+      throw new RemoteError(`Endpoint responded with HTTP ${status}.`, 422);
+    }
+
+    const contentEncoding =
+      typeof res.headers["content-encoding"] === "string"
+        ? res.headers["content-encoding"]
+        : undefined;
+    const contentLength =
+      typeof res.headers["content-length"] === "string"
+        ? res.headers["content-length"]
+        : undefined;
+
+    return await readLimitedJsonStream(
+      res,
+      contentEncoding,
+      contentLength,
+      abortController.signal
+    );
   } finally {
     clearTimeout(timer);
   }

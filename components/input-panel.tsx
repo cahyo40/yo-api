@@ -1,35 +1,62 @@
 "use client";
 
-import { useId, useMemo, useRef, useState } from "react";
-import type { InputMode } from "@/lib/types";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type {
+  BodyMode,
+  HttpMethod,
+  InputMode,
+  KeyValueEntry,
+  RemoteResponseMetadata,
+} from "@/lib/types";
 import { MAX_JSON_INPUT_LENGTH } from "@/lib/languages";
 import { TOKEN_CLASS_MAP, tokenizeCodeLine } from "@/lib/highlight";
 import { deriveCsvFilename, jsonToCsv } from "@/lib/csv";
-
-export type UrlHeaderDraft = {
-  id: string;
-  name: string;
-  value: string;
-  masked: boolean;
-};
+import { computeJsonDiff } from "@/lib/schema-diff";
+import { CsvTable } from "@/components/csv-table";
 
 export type InputPanelProps = {
   mode: InputMode;
   onModeChange: (mode: InputMode) => void;
   jsonText: string;
   onJsonChange: (text: string) => void;
+  // REST request state
+  method: HttpMethod;
+  onMethodChange: (method: HttpMethod) => void;
   url: string;
   onUrlChange: (url: string) => void;
-  urlHeaders: UrlHeaderDraft[];
-  onAddHeader: (preset?: "bearer") => void;
+  params: KeyValueEntry[];
+  onAddParam: () => void;
+  onUpdateParam: (
+    id: string,
+    patch: Partial<Pick<KeyValueEntry, "name" | "value" | "enabled">>
+  ) => void;
+  onRemoveParam: (id: string) => void;
+  headers: KeyValueEntry[];
+  onAddHeader: (preset?: "bearer" | "basic" | "apikey") => void;
   onUpdateHeader: (
     id: string,
-    patch: Partial<Pick<UrlHeaderDraft, "name" | "value" | "masked">>
+    patch: Partial<Pick<KeyValueEntry, "name" | "value" | "enabled" | "masked">>
   ) => void;
   onRemoveHeader: (id: string) => void;
-  urlResponseJson: string | null;
+  bodyMode: BodyMode;
+  onBodyModeChange: (bodyMode: BodyMode) => void;
+  bodyText: string;
+  onBodyTextChange: (text: string) => void;
+  // Variables & cURL & Save
+  unresolvedVars: string[];
+  onOpenEnvModal: () => void;
+  onOpenCurlModal: () => void;
+  onPasteCurl: (raw: string) => void;
+  onCopyCurl: () => boolean;
+  onOpenSaveModal: () => void;
+  // Response state
+  response: RemoteResponseMetadata | null;
+  baselineJson: string | null;
+  onPinBaseline: () => void;
+  onClearBaseline: () => void;
   onUseResponseInJson: () => void;
   onUrlSubmit: () => void;
+  // Codegen controls
   typeName: string;
   onTypeNameChange: (name: string) => void;
   onFormat: () => void;
@@ -38,18 +65,102 @@ export type InputPanelProps = {
   error: string | null;
 };
 
+const HTTP_METHODS: HttpMethod[] = [
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "HEAD",
+  "OPTIONS",
+];
+
+const METHOD_COLOR_MAP: Record<HttpMethod, string> = {
+  GET: "text-accent",
+  POST: "text-amber-300",
+  PUT: "text-sky-300",
+  PATCH: "text-sky-300",
+  DELETE: "text-danger",
+  HEAD: "text-muted",
+  OPTIONS: "text-muted",
+};
+
+const BODY_MODES: { value: BodyMode; label: string }[] = [
+  { value: "none", label: "None" },
+  { value: "json", label: "JSON" },
+  { value: "form", label: "Form" },
+  { value: "raw", label: "Raw" },
+];
+
+const RESPONSE_SKELETON_WIDTHS = [
+  "w-2/3",
+  "w-1/2",
+  "w-5/6",
+  "w-3/4",
+  "w-2/5",
+  "w-4/5",
+] as const;
+
+type ConfigTab = "params" | "headers" | "body";
+type ResponseTab = "json" | "csv" | "raw" | "headers" | "diff";
+
+function getStatusPillClass(status: number): string {
+  if (status >= 200 && status < 300) {
+    return "border-accent/40 bg-accent/10 text-accent";
+  }
+  if (status >= 400 && status < 500) {
+    return "border-amber-400/40 bg-amber-400/10 text-amber-300";
+  }
+  if (status >= 500) {
+    return "border-danger/40 bg-danger/10 text-danger";
+  }
+  return "border-border bg-bg text-muted";
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function formatVarToken(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed.startsWith("{{") && trimmed.endsWith("}}")) {
+    return trimmed;
+  }
+  return `{{${trimmed}}}`;
+}
+
 export function InputPanel({
   mode,
   onModeChange,
   jsonText,
   onJsonChange,
+  method,
+  onMethodChange,
   url,
   onUrlChange,
-  urlHeaders,
+  params,
+  onAddParam,
+  onUpdateParam,
+  onRemoveParam,
+  headers,
   onAddHeader,
   onUpdateHeader,
   onRemoveHeader,
-  urlResponseJson,
+  bodyMode,
+  onBodyModeChange,
+  bodyText,
+  onBodyTextChange,
+  unresolvedVars,
+  onOpenEnvModal,
+  onOpenCurlModal,
+  onPasteCurl,
+  onCopyCurl,
+  onOpenSaveModal,
+  response,
+  baselineJson,
+  onPinBaseline,
+  onClearBaseline,
   onUseResponseInJson,
   onUrlSubmit,
   typeName,
@@ -61,59 +172,137 @@ export function InputPanel({
 }: InputPanelProps) {
   const typeNameId = useId();
   const gutterRef = useRef<HTMLDivElement | null>(null);
-  const [urlSubTab, setUrlSubTab] = useState<"endpoint" | "headers">(
-    "endpoint"
-  );
-  const [responseView, setResponseView] = useState<"json" | "csv">("json");
+
+  const [configTab, setConfigTab] = useState<ConfigTab>("params");
+  const [configOpen, setConfigOpen] = useState<boolean>(false);
+  const [bodyFormatError, setBodyFormatError] = useState<string | null>(null);
+
+  const [responseView, setResponseView] = useState<ResponseTab>("json");
+  const [csvSubView, setCsvSubView] = useState<"table" | "raw">("table");
   const [respCopied, setRespCopied] = useState<boolean>(false);
+  const [curlCopied, setCurlCopied] = useState<boolean>(false);
+
+  const respTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const curlTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (respTimerRef.current) clearTimeout(respTimerRef.current);
+      if (curlTimerRef.current) clearTimeout(curlTimerRef.current);
+    };
+  }, []);
 
   const isOverLimit = jsonText.length > MAX_JSON_INPUT_LENGTH;
   const lineCount = Math.max(1, jsonText.split("\n").length);
-  const activeHeaderCount = urlHeaders.filter(
-    (h) => h.name.trim().length > 0 || h.value.length > 0
+
+  const activeParamCount = params.filter(
+    (p) => p.enabled && (p.name.trim().length > 0 || p.value.length > 0)
+  ).length;
+  const activeHeaderCount = headers.filter(
+    (h) => h.enabled && (h.name.trim().length > 0 || h.value.length > 0)
   ).length;
 
+  const isBodyDisabled = method === "GET" || method === "HEAD";
+
+  const effectiveResponseView: ResponseTab = useMemo(() => {
+    if (!response) return "raw";
+    if (responseView === "diff") {
+      if (response.isJson && baselineJson !== null) return "diff";
+      return response.isJson ? "json" : "raw";
+    }
+    if ((responseView === "json" || responseView === "csv") && !response.isJson) {
+      return "raw";
+    }
+    return responseView;
+  }, [response, responseView, baselineJson]);
+
   const formattedResponse = useMemo(() => {
-    if (!urlResponseJson) return null;
-    if (urlResponseJson.length > MAX_JSON_INPUT_LENGTH) {
-      return urlResponseJson;
+    if (!response || !response.isJson) return null;
+    if (response.bodyText.length > MAX_JSON_INPUT_LENGTH) {
+      return response.bodyText;
     }
     try {
-      return JSON.stringify(JSON.parse(urlResponseJson), null, 2);
+      return JSON.stringify(JSON.parse(response.bodyText), null, 2);
     } catch {
-      return urlResponseJson;
+      return response.bodyText;
     }
-  }, [urlResponseJson]);
+  }, [response]);
 
   const responseLines = useMemo(() => {
     if (!formattedResponse) return [];
     const lines = formattedResponse.split("\n");
-    // Cap syntax tokenization at 1,500 lines to keep large 2 MB responses snappy
     return lines.slice(0, 1500).map((l) => tokenizeCodeLine(l));
   }, [formattedResponse]);
 
   const csvResult = useMemo(() => {
-    if (!urlResponseJson) return null;
-    return jsonToCsv(urlResponseJson);
-  }, [urlResponseJson]);
+    if (!response || !response.isJson) return null;
+    return jsonToCsv(response.bodyText);
+  }, [response]);
 
   const csvLines = useMemo(() => {
     if (!csvResult || !csvResult.ok) return [];
     return csvResult.csv.split(/\r?\n/).slice(0, 1500);
   }, [csvResult]);
 
+  const diffResult = useMemo(() => {
+    if (!response || !response.isJson || baselineJson === null) return null;
+    return computeJsonDiff(baselineJson, response.bodyText);
+  }, [response, baselineJson]);
+
+  const responseHeaderEntries = useMemo(() => {
+    if (!response) return [];
+    return Object.entries(response.headers);
+  }, [response]);
+
+  const isExactBaselinePinned =
+    Boolean(response?.isJson) &&
+    baselineJson !== null &&
+    response?.bodyText === baselineJson;
+
+  function handleConfigTabClick(tab: ConfigTab) {
+    if (configOpen && configTab === tab) {
+      setConfigOpen(false);
+    } else {
+      setConfigTab(tab);
+      setConfigOpen(true);
+    }
+  }
+
+  function handleFormatBodyJson() {
+    setBodyFormatError(null);
+    if (!bodyText.trim()) return;
+    try {
+      const formatted = JSON.stringify(JSON.parse(bodyText), null, 2);
+      onBodyTextChange(formatted);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid JSON";
+      setBodyFormatError(`Invalid JSON: ${msg}`);
+    }
+  }
+
+  function handleCopyCurlClick() {
+    const ok = onCopyCurl();
+    if (!ok) return;
+    setCurlCopied(true);
+    if (curlTimerRef.current) clearTimeout(curlTimerRef.current);
+    curlTimerRef.current = setTimeout(() => setCurlCopied(false), 1500);
+  }
+
   async function handleCopyResponse() {
-    const textToCopy =
-      responseView === "csv"
-        ? csvResult && csvResult.ok
-          ? csvResult.csv
-          : null
-        : formattedResponse;
+    let textToCopy: string | null = null;
+    if (effectiveResponseView === "csv") {
+      textToCopy = csvResult && csvResult.ok ? csvResult.csv : null;
+    } else if (effectiveResponseView === "json") {
+      textToCopy = formattedResponse;
+    } else if (effectiveResponseView === "raw") {
+      textToCopy = response?.bodyText ?? null;
+    }
     if (!textToCopy) return;
     try {
       await navigator.clipboard.writeText(textToCopy);
       setRespCopied(true);
-      setTimeout(() => setRespCopied(false), 1500);
+      if (respTimerRef.current) clearTimeout(respTimerRef.current);
+      respTimerRef.current = setTimeout(() => setRespCopied(false), 1500);
     } catch {
       // Clipboard blocked
     }
@@ -140,13 +329,21 @@ export function InputPanel({
     }
   }
 
+  function handleUrlInputPaste(e: React.ClipboardEvent<HTMLInputElement>) {
+    const pasted = e.clipboardData.getData("text");
+    if (pasted.trim().toLowerCase().startsWith("curl ")) {
+      e.preventDefault();
+      onPasteCurl(pasted);
+    }
+  }
+
   return (
     <section
       aria-label="API response input"
       className="flex min-h-0 min-w-0 flex-col border-b border-border bg-bg lg:border-r lg:border-b-0"
     >
-      {/* Panel header: JSON / URL segmented tabs + URL sub-tabs (Endpoint | Headers) */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3">
+      {/* Panel header: JSON / URL segmented tabs + REST actions */}
+      <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-3 py-1.5">
         <div
           role="tablist"
           aria-label="Input mode"
@@ -189,46 +386,27 @@ export function InputPanel({
             Raw payload
           </span>
         ) : (
-          <div
-            role="tablist"
-            aria-label="URL request settings"
-            className="inline-flex rounded border border-border bg-bg p-0.5"
-          >
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              role="tab"
-              aria-selected={urlSubTab === "endpoint"}
-              onClick={() => setUrlSubTab("endpoint")}
-              className={`h-6 rounded-sm px-2.5 text-[11px] font-medium transition-[color,background-color,opacity] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
-                urlSubTab === "endpoint"
-                  ? "bg-surface-2 text-fg"
-                  : "text-muted hover:text-fg"
-              }`}
+              onClick={onOpenCurlModal}
+              className="h-7 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 sm:px-2.5 sm:text-xs"
             >
-              Endpoint
+              Import cURL
             </button>
             <button
               type="button"
-              role="tab"
-              aria-selected={urlSubTab === "headers"}
-              onClick={() => setUrlSubTab("headers")}
-              className={`inline-flex h-6 items-center gap-1.5 rounded-sm px-2.5 text-[11px] font-medium transition-[color,background-color,opacity] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
-                urlSubTab === "headers"
-                  ? "bg-surface-2 text-fg"
-                  : "text-muted hover:text-fg"
-              }`}
+              onClick={handleCopyCurlClick}
+              className="h-7 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 sm:px-2.5 sm:text-xs"
             >
-              <span>
-                {activeHeaderCount > 0
-                  ? `Headers (${activeHeaderCount})`
-                  : "Headers"}
-              </span>
-              {activeHeaderCount > 0 && (
-                <span
-                  aria-hidden="true"
-                  className="inline-block size-1.5 rounded-full bg-accent"
-                />
-              )}
+              {curlCopied ? "Copied" : "Copy cURL"}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenSaveModal}
+              className="h-7 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 sm:px-2.5 sm:text-xs"
+            >
+              Save
             </button>
           </div>
         )}
@@ -262,90 +440,516 @@ export function InputPanel({
             />
           </div>
         ) : (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              onUrlSubmit();
-            }}
-            className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4"
-          >
-            {urlSubTab === "endpoint" ? (
-              <div className="flex min-h-0 flex-1 flex-col gap-3.5">
-                <div className="flex flex-col gap-2.5 rounded border border-border bg-surface/50 p-3.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-accent">
-                      GET
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setUrlSubTab("headers")}
-                      className="text-xs text-muted transition-[color] duration-120 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                    >
-                      {activeHeaderCount > 0
-                        ? `${activeHeaderCount} auth/header active →`
-                        : "Need a token? Add headers →"}
-                    </button>
-                  </div>
-
-                  <div className="flex flex-col gap-2.5 sm:flex-row">
-                    <input
-                      type="url"
-                      value={url}
-                      onChange={(e) => onUrlChange(e.target.value)}
-                      aria-label="Endpoint URL"
-                      placeholder="https://api.example.com/v1/users"
-                      className="h-10 min-w-0 flex-1 rounded border border-border bg-bg px-3 font-mono text-[13px] text-fg placeholder:text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                    />
-                    <button
-                      type="submit"
-                      disabled={loading}
-                      className="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded bg-accent px-4 text-[13px] font-medium text-bg transition-[color,background-color,opacity,border-color] duration-120 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                    >
-                      <svg
-                        aria-hidden="true"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        className="size-4"
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 sm:p-4">
+            {/* Request bar */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                onUrlSubmit();
+              }}
+              className="flex shrink-0 flex-col gap-2"
+            >
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-stretch">
+                <div className="flex min-w-0 flex-1 items-stretch gap-1.5">
+                  <select
+                    aria-label="HTTP method"
+                    value={method}
+                    onChange={(e) =>
+                      onMethodChange(e.target.value as HttpMethod)
+                    }
+                    className={`h-9 shrink-0 rounded border border-border bg-surface px-2 font-mono text-xs font-semibold transition-[color,background-color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${METHOD_COLOR_MAP[method]}`}
+                  >
+                    {HTTP_METHODS.map((m) => (
+                      <option
+                        key={m}
+                        value={m}
+                        className="bg-surface text-fg"
                       >
-                        <path
-                          d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"
-                          stroke="currentColor"
-                          strokeWidth="1.6"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      </svg>
-                      <span>{loading ? "Fetching…" : "Fetch & generate"}</span>
-                    </button>
-                  </div>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+
+                  <input
+                    type="text"
+                    inputMode="url"
+                    value={url}
+                    onChange={(e) => onUrlChange(e.target.value)}
+                    onPaste={handleUrlInputPaste}
+                    aria-label="Endpoint URL"
+                    placeholder="https://api.example.com/v1/users"
+                    spellCheck={false}
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    className="h-9 min-w-0 flex-1 rounded border border-border bg-surface px-3 font-mono text-[13px] text-fg placeholder:text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                  />
                 </div>
 
-                <p className="text-xs leading-5 text-muted">
-                  Public HTTP/HTTPS GET endpoints returning JSON (max 2 MB, 10s
-                  timeout).
-                </p>
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded bg-accent px-4 text-xs font-medium text-bg transition-[color,background-color,opacity,border-color] duration-120 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                >
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    className="size-3.5"
+                  >
+                    <path
+                      d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"
+                      stroke="currentColor"
+                      strokeWidth="1.6"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span>{loading ? "Sending…" : "Send"}</span>
+                </button>
+              </div>
 
-                {/* Endpoint JSON Response viewer */}
-                <div className="flex min-h-[220px] flex-1 flex-col overflow-hidden rounded border border-border bg-bg">
-                  <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-3 py-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-medium text-fg">
-                        Response
-                      </span>
-                      {formattedResponse !== null && (
-                        <>
-                          <div
-                            role="tablist"
-                            aria-label="Response format"
-                            className="inline-flex rounded border border-border bg-bg p-0.5"
+              {/* Unresolved environment variables warning */}
+              {unresolvedVars.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-400/35 bg-amber-400/10 px-2.5 py-1.5 text-xs text-amber-300">
+                  <span className="min-w-0 truncate font-mono text-[11px]">
+                    Unresolved variables:{" "}
+                    {unresolvedVars.map(formatVarToken).join(", ")}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onOpenEnvModal}
+                    className="shrink-0 rounded border border-amber-400/40 bg-bg/60 px-2 py-0.5 text-[11px] font-medium text-amber-200 transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                  >
+                    Configure
+                  </button>
+                </div>
+              )}
+            </form>
+
+            {/* Request Config Card: Params | Headers | Body */}
+            <div className="shrink-0 overflow-hidden rounded border border-border bg-surface/40">
+              <div className="flex items-center justify-between gap-2 border-b border-border/80 bg-surface px-2.5 py-1.5">
+                <div
+                  role="tablist"
+                  aria-label="Request configuration"
+                  className="inline-flex rounded border border-border bg-bg p-0.5"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={configOpen && configTab === "params"}
+                    onClick={() => handleConfigTabClick("params")}
+                    className={`h-6 rounded-sm px-2.5 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                      configOpen && configTab === "params"
+                        ? "bg-surface-2 text-fg"
+                        : "text-muted hover:text-fg"
+                    }`}
+                  >
+                    Params
+                    {activeParamCount > 0 ? ` (${activeParamCount})` : ""}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={configOpen && configTab === "headers"}
+                    onClick={() => handleConfigTabClick("headers")}
+                    className={`h-6 rounded-sm px-2.5 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                      configOpen && configTab === "headers"
+                        ? "bg-surface-2 text-fg"
+                        : "text-muted hover:text-fg"
+                    }`}
+                  >
+                    Headers
+                    {activeHeaderCount > 0 ? ` (${activeHeaderCount})` : ""}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={configOpen && configTab === "body"}
+                    onClick={() => handleConfigTabClick("body")}
+                    className={`inline-flex h-6 items-center gap-1.5 rounded-sm px-2.5 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                      configOpen && configTab === "body"
+                        ? "bg-surface-2 text-fg"
+                        : "text-muted hover:text-fg"
+                    }`}
+                  >
+                    <span>Body</span>
+                    {!isBodyDisabled && bodyMode !== "none" && (
+                      <span
+                        aria-hidden="true"
+                        className="inline-block size-1.5 rounded-full bg-accent"
+                      />
+                    )}
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  aria-expanded={configOpen}
+                  onClick={() => setConfigOpen((prev) => !prev)}
+                  className="h-6 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-muted transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                >
+                  {configOpen ? "Hide" : "Show"}
+                </button>
+              </div>
+
+              {configOpen && (
+                <div className="max-h-56 overflow-y-auto p-3">
+                  {configTab === "params" && (
+                    <div className="flex flex-col gap-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-muted">
+                          Query parameters
+                        </span>
+                        <button
+                          type="button"
+                          onClick={onAddParam}
+                          className="h-6 rounded border border-border bg-surface px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                        >
+                          + Add param
+                        </button>
+                      </div>
+
+                      {params.length === 0 ? (
+                        <p className="rounded border border-dashed border-border bg-bg/60 px-3 py-2.5 text-center text-xs text-muted">
+                          No query parameters yet. Parameters stay synced with
+                          the endpoint URL.
+                        </p>
+                      ) : (
+                        <div className="flex flex-col gap-1.5">
+                          {params.map((row) => (
+                            <div
+                              key={row.id}
+                              className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={row.enabled}
+                                onChange={(e) =>
+                                  onUpdateParam(row.id, {
+                                    enabled: e.target.checked,
+                                  })
+                                }
+                                aria-label="Enable parameter"
+                                className="size-4 shrink-0 accent-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              />
+                              <input
+                                type="text"
+                                value={row.name}
+                                onChange={(e) =>
+                                  onUpdateParam(row.id, {
+                                    name: e.target.value,
+                                  })
+                                }
+                                placeholder="key"
+                                aria-label="Parameter name"
+                                spellCheck={false}
+                                className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              />
+                              <input
+                                type="text"
+                                value={row.value}
+                                onChange={(e) =>
+                                  onUpdateParam(row.id, {
+                                    value: e.target.value,
+                                  })
+                                }
+                                placeholder="value"
+                                aria-label="Parameter value"
+                                spellCheck={false}
+                                className="h-8 min-w-0 flex-[1.3] rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => onRemoveParam(row.id)}
+                                aria-label="Remove parameter"
+                                title="Remove parameter"
+                                className="flex size-8 shrink-0 items-center justify-center rounded border border-border bg-transparent text-sm text-muted transition-[color,background-color,border-color] duration-120 hover:border-danger/40 hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {configTab === "headers" && (
+                    <div className="flex flex-col gap-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="text-[11px] font-medium text-muted">
+                          {activeHeaderCount > 0
+                            ? `Headers (${activeHeaderCount})`
+                            : "Headers (optional)"}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={headers.length >= 10}
+                            onClick={() => onAddHeader("bearer")}
+                            className="h-6 rounded border border-border bg-surface px-2 text-[11px] font-medium text-fg transition-[color,background-color,opacity,border-color] duration-120 hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                           >
+                            + Bearer token
+                          </button>
+                          <button
+                            type="button"
+                            disabled={headers.length >= 10}
+                            onClick={() => onAddHeader("basic")}
+                            className="h-6 rounded border border-border bg-surface px-2 text-[11px] font-medium text-fg transition-[color,background-color,opacity,border-color] duration-120 hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          >
+                            + Basic Auth
+                          </button>
+                          <button
+                            type="button"
+                            disabled={headers.length >= 10}
+                            onClick={() => onAddHeader("apikey")}
+                            className="h-6 rounded border border-border bg-surface px-2 text-[11px] font-medium text-fg transition-[color,background-color,opacity,border-color] duration-120 hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          >
+                            + API Key
+                          </button>
+                          <button
+                            type="button"
+                            disabled={headers.length >= 10}
+                            onClick={() => onAddHeader()}
+                            className="h-6 rounded border border-border bg-surface px-2 text-[11px] font-medium text-fg transition-[color,background-color,opacity,border-color] duration-120 hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          >
+                            + Add header
+                          </button>
+                        </div>
+                      </div>
+
+                      {headers.length === 0 ? (
+                        <p className="rounded border border-dashed border-border bg-bg/60 px-3 py-2.5 text-center text-xs text-muted">
+                          No custom headers added yet. Use quick presets above
+                          for authenticated APIs.
+                        </p>
+                      ) : (
+                        <div className="flex flex-col gap-1.5">
+                          {headers.map((row) => (
+                            <div
+                              key={row.id}
+                              className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={row.enabled}
+                                onChange={(e) =>
+                                  onUpdateHeader(row.id, {
+                                    enabled: e.target.checked,
+                                  })
+                                }
+                                aria-label="Enable header"
+                                className="size-4 shrink-0 accent-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              />
+                              <input
+                                type="text"
+                                maxLength={128}
+                                value={row.name}
+                                onChange={(e) =>
+                                  onUpdateHeader(row.id, {
+                                    name: e.target.value,
+                                  })
+                                }
+                                placeholder="Authorization"
+                                aria-label="Header name"
+                                spellCheck={false}
+                                className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              />
+                              <input
+                                type={row.masked ? "password" : "text"}
+                                maxLength={4096}
+                                value={row.value}
+                                onChange={(e) =>
+                                  onUpdateHeader(row.id, {
+                                    value: e.target.value,
+                                  })
+                                }
+                                placeholder="Bearer <token>"
+                                aria-label="Header value"
+                                autoComplete="off"
+                                spellCheck={false}
+                                className="h-8 min-w-0 flex-[1.3] rounded border border-border bg-bg px-2.5 font-mono text-xs text-fg placeholder:text-muted/70 transition-[color,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateHeader(row.id, {
+                                    masked: !row.masked,
+                                  })
+                                }
+                                aria-label={
+                                  row.masked ? "Show value" : "Hide value"
+                                }
+                                title={row.masked ? "Show value" : "Hide value"}
+                                className="h-8 shrink-0 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-muted transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              >
+                                {row.masked ? "Show" : "Hide"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onRemoveHeader(row.id)}
+                                aria-label="Remove header"
+                                title="Remove header"
+                                className="flex size-8 shrink-0 items-center justify-center rounded border border-border bg-transparent text-sm text-muted transition-[color,background-color,border-color] duration-120 hover:border-danger/40 hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <p className="text-[11px] leading-4 text-muted">
+                        Headers are sent only with this request and never saved
+                        to server.
+                      </p>
+                    </div>
+                  )}
+
+                  {configTab === "body" && (
+                    <div className="flex flex-col gap-2.5">
+                      {isBodyDisabled ? (
+                        <p className="rounded border border-dashed border-border bg-bg/60 px-3 py-3 text-center text-xs text-muted">
+                          Request body is disabled for GET and HEAD requests.
+                        </p>
+                      ) : (
+                        <>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div
+                              role="tablist"
+                              aria-label="Request body mode"
+                              className="inline-flex rounded border border-border bg-bg p-0.5"
+                            >
+                              {BODY_MODES.map((opt) => (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={bodyMode === opt.value}
+                                  onClick={() => {
+                                    setBodyFormatError(null);
+                                    onBodyModeChange(opt.value);
+                                  }}
+                                  className={`h-6 rounded-sm px-2.5 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                                    bodyMode === opt.value
+                                      ? "bg-surface-2 text-fg"
+                                      : "text-muted hover:text-fg"
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+
+                            {bodyMode === "json" && (
+                              <button
+                                type="button"
+                                onClick={handleFormatBodyJson}
+                                className="h-6 rounded border border-border bg-surface px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              >
+                                Format JSON
+                              </button>
+                            )}
+                          </div>
+
+                          {bodyMode === "none" ? (
+                            <p className="rounded border border-dashed border-border bg-bg/60 px-3 py-2.5 text-center text-xs text-muted">
+                              No request body will be sent.
+                            </p>
+                          ) : (
+                            <div className="flex flex-col gap-1.5">
+                              {bodyMode === "form" && (
+                                <p className="font-mono text-[11px] text-muted">
+                                  URL-encoded form format:{" "}
+                                  <span className="text-fg">
+                                    key=value&amp;other=123
+                                  </span>
+                                </p>
+                              )}
+                              <textarea
+                                value={bodyText}
+                                onChange={(e) => {
+                                  if (bodyFormatError) setBodyFormatError(null);
+                                  onBodyTextChange(e.target.value);
+                                }}
+                                rows={5}
+                                spellCheck={false}
+                                autoCapitalize="off"
+                                autoCorrect="off"
+                                aria-label={
+                                  bodyMode === "json"
+                                    ? "JSON request body"
+                                    : bodyMode === "form"
+                                      ? "Form request body"
+                                      : "Raw request body"
+                                }
+                                placeholder={
+                                  bodyMode === "json"
+                                    ? '{\n  "name": "Ada"\n}'
+                                    : bodyMode === "form"
+                                      ? "key=value&other=123"
+                                      : "Enter raw request body…"
+                                }
+                                className="w-full resize-y rounded border border-border bg-bg p-2.5 font-mono text-xs leading-5 text-fg placeholder:text-muted/70 [tab-size:2] focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              />
+                              {bodyFormatError && (
+                                <p
+                                  role="alert"
+                                  className="text-[11px] text-danger"
+                                >
+                                  {bodyFormatError}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Response Viewer */}
+            <div className="flex min-h-[240px] flex-1 flex-col overflow-hidden rounded border border-border bg-bg">
+              {/* Response header */}
+              <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-3 py-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-fg">Response</span>
+
+                  {response !== null && (
+                    <>
+                      <span
+                        className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums ${getStatusPillClass(
+                          response.status
+                        )}`}
+                      >
+                        {response.status} {response.statusText}
+                      </span>
+
+                      <span className="rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted">
+                        {response.durationMs} ms
+                      </span>
+
+                      <span className="rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted">
+                        {formatByteSize(response.sizeBytes)}
+                      </span>
+
+                      <div
+                        role="tablist"
+                        aria-label="Response format"
+                        className="inline-flex flex-wrap rounded border border-border bg-bg p-0.5"
+                      >
+                        {response.isJson && (
+                          <>
                             <button
                               type="button"
                               role="tab"
-                              aria-selected={responseView === "json"}
+                              aria-selected={effectiveResponseView === "json"}
                               onClick={() => setResponseView("json")}
                               className={`h-5 rounded-sm px-2 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
-                                responseView === "json"
+                                effectiveResponseView === "json"
                                   ? "bg-surface-2 text-fg"
                                   : "text-muted hover:text-fg"
                               }`}
@@ -355,81 +959,195 @@ export function InputPanel({
                             <button
                               type="button"
                               role="tab"
-                              aria-selected={responseView === "csv"}
+                              aria-selected={effectiveResponseView === "csv"}
                               onClick={() => setResponseView("csv")}
                               className={`h-5 rounded-sm px-2 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
-                                responseView === "csv"
+                                effectiveResponseView === "csv"
                                   ? "bg-surface-2 text-fg"
                                   : "text-muted hover:text-fg"
                               }`}
                             >
                               CSV
                             </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={effectiveResponseView === "raw"}
+                          onClick={() => setResponseView("raw")}
+                          className={`h-5 rounded-sm px-2 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                            effectiveResponseView === "raw"
+                              ? "bg-surface-2 text-fg"
+                              : "text-muted hover:text-fg"
+                          }`}
+                        >
+                          Raw
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={effectiveResponseView === "headers"}
+                          onClick={() => setResponseView("headers")}
+                          className={`h-5 rounded-sm px-2 font-mono text-[11px] font-medium tabular-nums transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                            effectiveResponseView === "headers"
+                              ? "bg-surface-2 text-fg"
+                              : "text-muted hover:text-fg"
+                          }`}
+                        >
+                          Headers ({responseHeaderEntries.length})
+                        </button>
+                        {response.isJson && baselineJson !== null && (
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={effectiveResponseView === "diff"}
+                            onClick={() => setResponseView("diff")}
+                            className={`inline-flex h-5 items-center gap-1 rounded-sm px-2 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                              effectiveResponseView === "diff"
+                                ? "bg-surface-2 text-fg"
+                                : "text-muted hover:text-fg"
+                            }`}
+                          >
+                            <span>Diff</span>
+                            {diffResult && diffResult.ok && (
+                              <span
+                                className={`rounded-sm px-1 font-mono text-[10px] tabular-nums ${
+                                  diffResult.diffs.length > 0
+                                    ? "bg-amber-400/20 text-amber-300"
+                                    : "bg-accent/15 text-accent"
+                                }`}
+                              >
+                                {diffResult.diffs.length}
+                              </span>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {response !== null && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {effectiveResponseView === "csv" &&
+                      csvResult &&
+                      csvResult.ok && (
+                        <>
+                          <div
+                            role="tablist"
+                            aria-label="CSV view mode"
+                            className="inline-flex rounded border border-border bg-bg p-0.5"
+                          >
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={csvSubView === "table"}
+                              onClick={() => setCsvSubView("table")}
+                              className={`h-5 rounded-sm px-2 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                                csvSubView === "table"
+                                  ? "bg-surface-2 text-fg"
+                                  : "text-muted hover:text-fg"
+                              }`}
+                            >
+                              Table
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={csvSubView === "raw"}
+                              onClick={() => setCsvSubView("raw")}
+                              className={`h-5 rounded-sm px-2 text-[11px] font-medium transition-[color,background-color] duration-120 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                                csvSubView === "raw"
+                                  ? "bg-surface-2 text-fg"
+                                  : "text-muted hover:text-fg"
+                              }`}
+                            >
+                              Raw CSV
+                            </button>
                           </div>
 
-                          {responseView === "csv" &&
-                          csvResult &&
-                          csvResult.ok ? (
-                            <span className="rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                              {csvResult.rowCount} rows ·{" "}
-                              {csvResult.columnCount} cols
-                              {csvResult.sourcePath
-                                ? ` · .${csvResult.sourcePath}`
-                                : ""}
-                            </span>
-                          ) : (
-                            <span className="rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                              {(formattedResponse.length / 1024).toFixed(1)} KB
-                            </span>
-                          )}
+                          <button
+                            type="button"
+                            onClick={handleCopyResponse}
+                            className="h-6 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          >
+                            {respCopied ? "Copied" : "Copy CSV"}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={handleDownloadCsv}
+                            title="Download endpoint data as CSV"
+                            className="inline-flex h-6 items-center gap-1 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          >
+                            <svg
+                              viewBox="0 0 16 16"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.5"
+                              className="h-3 w-3"
+                              aria-hidden="true"
+                            >
+                              <path
+                                d="M8 2.5v8m0 0L4.75 7.25M8 10.5l3.25-3.25M3 13.5h10"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                            <span>Download CSV</span>
+                          </button>
                         </>
                       )}
-                    </div>
 
-                    {formattedResponse !== null && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={handleCopyResponse}
-                          disabled={
-                            responseView === "csv" &&
-                            (!csvResult || !csvResult.ok)
-                          }
-                          className="h-6 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color,opacity] duration-120 hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                        >
-                          {respCopied
-                            ? "Copied"
-                            : responseView === "csv"
-                              ? "Copy CSV"
-                              : "Copy"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleDownloadCsv}
-                          disabled={!csvResult || !csvResult.ok}
-                          title={
-                            csvResult && !csvResult.ok
-                              ? csvResult.error
-                              : "Download endpoint data as CSV"
-                          }
-                          className="inline-flex h-6 items-center gap-1 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color,opacity] duration-120 hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                        >
-                          <svg
-                            viewBox="0 0 16 16"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="1.5"
-                            className="h-3 w-3"
-                            aria-hidden="true"
+                    {(effectiveResponseView === "json" ||
+                      effectiveResponseView === "raw") && (
+                      <button
+                        type="button"
+                        onClick={handleCopyResponse}
+                        disabled={!response.bodyText}
+                        className="h-6 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color,opacity] duration-120 hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                      >
+                        {respCopied ? "Copied" : "Copy"}
+                      </button>
+                    )}
+
+                    {response.isJson && (
+                      <>
+                        {isExactBaselinePinned ? (
+                          <button
+                            type="button"
+                            onClick={onClearBaseline}
+                            title="Clear pinned baseline"
+                            className="inline-flex h-6 items-center gap-1.5 rounded border border-accent/40 bg-accent/10 px-2 text-[11px] font-medium text-accent transition-[color,background-color,border-color] duration-120 hover:bg-accent/20 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                           >
-                            <path
-                              d="M8 2.5v8m0 0L4.75 7.25M8 10.5l3.25-3.25M3 13.5h10"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
+                            <span
+                              aria-hidden="true"
+                              className="inline-block size-1.5 rounded-full bg-accent"
                             />
-                          </svg>
-                          <span>Download CSV</span>
-                        </button>
+                            <span>Pinned</span>
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={onPinBaseline}
+                              className="h-6 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            >
+                              Pin baseline
+                            </button>
+                            {baselineJson !== null && (
+                              <button
+                                type="button"
+                                onClick={onClearBaseline}
+                                className="h-6 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-muted transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              >
+                                Clear baseline
+                              </button>
+                            )}
+                          </>
+                        )}
+
                         <button
                           type="button"
                           onClick={onUseResponseInJson}
@@ -437,202 +1155,312 @@ export function InputPanel({
                         >
                           Edit in JSON
                         </button>
-                      </div>
+                      </>
                     )}
                   </div>
+                )}
+              </div>
 
-                  <div className="min-h-0 flex-1 overflow-auto">
-                    {loading ? (
-                      <div className="space-y-2 p-3">
-                        <div className="h-3.5 w-2/3 rounded bg-surface-2 animate-pulse motion-reduce:animate-none" />
-                        <div className="h-3.5 w-1/2 rounded bg-surface-2 animate-pulse motion-reduce:animate-none" />
-                        <div className="h-3.5 w-3/4 rounded bg-surface-2 animate-pulse motion-reduce:animate-none" />
-                      </div>
-                    ) : formattedResponse === null ? (
-                      <p className="p-3 text-xs text-muted">
-                        Click Fetch &amp; generate to inspect the endpoint JSON
-                        response.
-                      </p>
-                    ) : responseView === "csv" ? (
-                      csvResult && csvResult.ok ? (
-                        <div className="flex min-h-full">
-                          <div
-                            aria-hidden="true"
-                            className="w-9 shrink-0 border-r border-border/60 bg-surface/35 py-2.5 pr-2 text-right font-mono text-[11px] leading-5 text-muted/55 select-none"
-                          >
-                            {csvLines.map((_, idx) => (
-                              <div key={idx}>{idx + 1}</div>
-                            ))}
-                          </div>
-                          <pre className="min-w-0 flex-1 overflow-x-auto p-2.5 font-mono text-[12px] leading-5 text-fg">
-                            <code>
-                              {csvLines.map((line, lineIdx) => (
-                                <div
-                                  key={lineIdx}
-                                  className={
-                                    lineIdx === 0
-                                      ? "min-h-5 font-semibold text-accent"
-                                      : "min-h-5"
-                                  }
-                                >
-                                  {line}
-                                </div>
-                              ))}
-                            </code>
-                          </pre>
-                        </div>
-                      ) : (
-                        <p className="p-3 text-xs text-muted">
-                          {csvResult?.error ?? "Unable to convert to CSV."}
-                        </p>
-                      )
+              {/* Response body */}
+              <div
+                aria-busy={loading || undefined}
+                className="flex min-h-0 flex-1 flex-col overflow-auto"
+              >
+                {loading ? (
+                  <div className="space-y-2 p-3">
+                    <span className="sr-only">Loading response…</span>
+                    {RESPONSE_SKELETON_WIDTHS.map((widthClass, idx) => (
+                      <div
+                        key={idx}
+                        className={`h-3.5 ${widthClass} rounded bg-surface-2 animate-pulse motion-reduce:animate-none`}
+                      />
+                    ))}
+                  </div>
+                ) : response === null ? (
+                  <p className="p-3 text-xs text-muted">
+                    Enter a URL and click Send to inspect the response.
+                  </p>
+                ) : effectiveResponseView === "csv" ? (
+                  csvResult && csvResult.ok ? (
+                    csvSubView === "table" ? (
+                      <CsvTable
+                        csv={csvResult.csv}
+                        headers={csvResult.headers}
+                      />
                     ) : (
                       <div className="flex min-h-full">
                         <div
                           aria-hidden="true"
                           className="w-9 shrink-0 border-r border-border/60 bg-surface/35 py-2.5 pr-2 text-right font-mono text-[11px] leading-5 text-muted/55 select-none"
                         >
-                          {responseLines.map((_, idx) => (
+                          {csvLines.map((_, idx) => (
                             <div key={idx}>{idx + 1}</div>
                           ))}
                         </div>
                         <pre className="min-w-0 flex-1 overflow-x-auto p-2.5 font-mono text-[12px] leading-5 text-fg">
                           <code>
-                            {responseLines.map((tokens, lineIdx) => (
-                              <div key={lineIdx} className="min-h-5">
-                                {tokens.length === 1 &&
-                                tokens[0].text === "" ? (
-                                  "\n"
-                                ) : (
-                                  tokens.map((tok, tokIdx) => (
-                                    <span
-                                      key={tokIdx}
-                                      className={TOKEN_CLASS_MAP[tok.kind]}
-                                    >
-                                      {tok.text}
-                                    </span>
-                                  ))
-                                )}
+                            {csvLines.map((line, lineIdx) => (
+                              <div
+                                key={lineIdx}
+                                className={
+                                  lineIdx === 0
+                                    ? "min-h-5 font-semibold text-accent"
+                                    : "min-h-5"
+                                }
+                              >
+                                {line}
                               </div>
                             ))}
                           </code>
                         </pre>
                       </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-fg">
-                    {activeHeaderCount > 0
-                      ? `Headers (${activeHeaderCount})`
-                      : "Headers (optional)"}
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={urlHeaders.length >= 10}
-                      onClick={() => onAddHeader("bearer")}
-                      className="h-7 rounded border border-border bg-surface px-2 text-xs font-medium text-fg transition-[color,background-color,opacity,border-color] duration-120 hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                    >
-                      + Bearer token
-                    </button>
-                    <button
-                      type="button"
-                      disabled={urlHeaders.length >= 10}
-                      onClick={() => onAddHeader()}
-                      className="h-7 rounded border border-border bg-surface px-2 text-xs font-medium text-fg transition-[color,background-color,opacity,border-color] duration-120 hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                    >
-                      + Add header
-                    </button>
-                  </div>
-                </div>
-
-                {urlHeaders.length === 0 ? (
-                  <div className="rounded border border-dashed border-border bg-surface/35 p-4 text-center">
-                    <p className="text-xs text-muted">
-                      No custom headers added yet. Use{" "}
-                      <span className="font-mono text-fg">+ Bearer token</span>{" "}
-                      for authenticated APIs.
+                    )
+                  ) : (
+                    <p className="p-3 text-xs text-muted">
+                      {csvResult?.error ?? "Unable to convert to CSV."}
                     </p>
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-2">
-                    {urlHeaders.map((row) => (
-                      <div
-                        key={row.id}
-                        className="grid grid-cols-1 gap-1.5 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto]"
-                      >
-                        <input
-                          type="text"
-                          maxLength={128}
-                          value={row.name}
-                          onChange={(e) =>
-                            onUpdateHeader(row.id, { name: e.target.value })
-                          }
-                          placeholder="Authorization"
-                          aria-label="Header name"
-                          className="h-9 min-w-0 rounded border border-border bg-surface px-3 font-mono text-[13px] text-fg placeholder:text-muted/70 transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                        />
-                        <input
-                          type={row.masked ? "password" : "text"}
-                          maxLength={4096}
-                          value={row.value}
-                          onChange={(e) =>
-                            onUpdateHeader(row.id, { value: e.target.value })
-                          }
-                          placeholder="Bearer <token>"
-                          aria-label="Header value"
-                          autoComplete="off"
-                          spellCheck={false}
-                          className="h-9 min-w-0 rounded border border-border bg-surface px-3 font-mono text-[13px] text-fg placeholder:text-muted/70 transition-[color,background-color,opacity,border-color] duration-120 hover:border-muted/60 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                        />
-                        <div className="flex items-center justify-end gap-1">
+                  )
+                ) : effectiveResponseView === "raw" ? (
+                  response.bodyText === "" ? (
+                    <p className="p-3 font-mono text-xs text-muted">
+                      No response body (HTTP {response.status}).
+                    </p>
+                  ) : (
+                    <pre className="min-w-0 flex-1 overflow-auto p-3 font-mono text-[12px] leading-5 whitespace-pre-wrap break-words text-fg">
+                      <code>{response.bodyText}</code>
+                    </pre>
+                  )
+                ) : effectiveResponseView === "headers" ? (
+                  responseHeaderEntries.length === 0 ? (
+                    <p className="p-3 text-xs text-muted">
+                      No response headers returned.
+                    </p>
+                  ) : (
+                    <div className="min-h-0 flex-1 overflow-auto">
+                      <table className="w-full border-collapse text-left font-mono text-xs">
+                        <thead className="sticky top-0 z-10 bg-surface">
+                          <tr className="border-b border-border text-[11px] text-muted">
+                            <th
+                              scope="col"
+                              className="w-1/3 border-r border-border/60 px-3 py-2 font-medium"
+                            >
+                              Header
+                            </th>
+                            <th scope="col" className="px-3 py-2 font-medium">
+                              Value
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border/60">
+                          {responseHeaderEntries.map(([name, val]) => (
+                            <tr
+                              key={name}
+                              className="transition-[background-color] duration-120 hover:bg-surface-2/50"
+                            >
+                              <td className="border-r border-border/40 px-3 py-1.5 align-top font-medium break-all text-fg">
+                                {name}
+                              </td>
+                              <td className="px-3 py-1.5 align-top break-all tabular-nums text-muted">
+                                {val}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )
+                ) : effectiveResponseView === "diff" ? (
+                  <div className="flex min-h-0 flex-1 flex-col gap-3 p-3">
+                    {!diffResult ? (
+                      <p className="text-xs text-muted">
+                        Pin a JSON baseline response to compare schemas.
+                      </p>
+                    ) : !diffResult.ok ? (
+                      <p role="alert" className="text-xs text-danger">
+                        {diffResult.error}
+                      </p>
+                    ) : diffResult.identical ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-accent/30 bg-accent/10 px-3 py-2.5">
+                        <span className="text-xs font-medium text-accent">
+                          Schemas are identical.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={onClearBaseline}
+                          className="h-6 rounded border border-border bg-bg px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                        >
+                          Clear baseline
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+                            <span className="text-accent">
+                              +
+                              {
+                                diffResult.diffs.filter(
+                                  (d) => d.kind === "added"
+                                ).length
+                              }{" "}
+                              added
+                            </span>
+                            <span className="text-danger">
+                              -
+                              {
+                                diffResult.diffs.filter(
+                                  (d) => d.kind === "removed"
+                                ).length
+                              }{" "}
+                              removed
+                            </span>
+                            <span className="text-amber-300">
+                              ~
+                              {
+                                diffResult.diffs.filter(
+                                  (d) => d.kind === "type_changed"
+                                ).length
+                              }{" "}
+                              type changed
+                            </span>
+                          </div>
                           <button
                             type="button"
-                            onClick={() =>
-                              onUpdateHeader(row.id, { masked: !row.masked })
-                            }
-                            aria-label={
-                              row.masked ? "Show value" : "Hide value"
-                            }
-                            title={row.masked ? "Show value" : "Hide value"}
-                            className="h-9 rounded border border-border bg-transparent px-2.5 text-xs font-medium text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:bg-surface-2 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            onClick={onClearBaseline}
+                            className="h-6 rounded border border-border bg-transparent px-2 text-[11px] font-medium text-fg transition-[color,background-color,border-color] duration-120 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                           >
-                            {row.masked ? "Show" : "Hide"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onRemoveHeader(row.id)}
-                            aria-label="Remove header"
-                            title="Remove header"
-                            className="flex size-9 items-center justify-center rounded border border-border bg-transparent text-sm text-muted transition-[color,background-color,opacity,border-color] duration-120 hover:border-danger/40 hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                          >
-                            ×
+                            Clear baseline
                           </button>
                         </div>
-                      </div>
-                    ))}
+
+                        <div className="overflow-hidden rounded border border-border">
+                          <table className="w-full border-collapse text-left font-mono text-xs">
+                            <thead className="bg-surface text-[11px] text-muted">
+                              <tr className="border-b border-border">
+                                <th className="px-3 py-1.5 font-medium">
+                                  Change
+                                </th>
+                                <th className="px-3 py-1.5 font-medium">
+                                  Path
+                                </th>
+                                <th className="px-3 py-1.5 font-medium">
+                                  Types &amp; Sample
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-border/60">
+                              {diffResult.diffs.map((entry, idx) => (
+                                <tr
+                                  key={`${entry.path}-${entry.kind}-${idx}`}
+                                  className="hover:bg-surface-2/40"
+                                >
+                                  <td className="px-3 py-1.5 align-top whitespace-nowrap">
+                                    {entry.kind === "added" ? (
+                                      <span className="rounded border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-[10px] font-semibold text-accent">
+                                        ADDED
+                                      </span>
+                                    ) : entry.kind === "removed" ? (
+                                      <span className="rounded border border-danger/40 bg-danger/10 px-1.5 py-0.5 text-[10px] font-semibold text-danger">
+                                        REMOVED
+                                      </span>
+                                    ) : (
+                                      <span className="rounded border border-amber-400/40 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                                        CHANGED
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="px-3 py-1.5 align-top break-all text-fg">
+                                    {entry.path}
+                                  </td>
+                                  <td className="px-3 py-1.5 align-top text-[11px] text-muted">
+                                    {entry.kind === "added" && (
+                                      <div>
+                                        <span className="text-accent">
+                                          {entry.newType}
+                                        </span>
+                                        {entry.newSample !== undefined && (
+                                          <div className="mt-0.5 truncate text-muted/80">
+                                            sample: {entry.newSample}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                    {entry.kind === "removed" && (
+                                      <div>
+                                        <span className="text-danger">
+                                          {entry.oldType}
+                                        </span>
+                                        {entry.oldSample !== undefined && (
+                                          <div className="mt-0.5 truncate text-muted/80">
+                                            was: {entry.oldSample}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                    {entry.kind === "type_changed" && (
+                                      <div>
+                                        <span className="text-danger">
+                                          {entry.oldType}
+                                        </span>
+                                        <span className="mx-1 text-muted">
+                                          -&gt;
+                                        </span>
+                                        <span className="text-amber-300">
+                                          {entry.newType}
+                                        </span>
+                                        {(entry.oldSample !== undefined ||
+                                          entry.newSample !== undefined) && (
+                                          <div className="mt-0.5 truncate text-muted/80">
+                                            {entry.oldSample ?? "—"} -&gt;{" "}
+                                            {entry.newSample ?? "—"}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex min-h-full">
+                    <div
+                      aria-hidden="true"
+                      className="w-9 shrink-0 border-r border-border/60 bg-surface/35 py-2.5 pr-2 text-right font-mono text-[11px] leading-5 text-muted/55 select-none"
+                    >
+                      {responseLines.map((_, idx) => (
+                        <div key={idx}>{idx + 1}</div>
+                      ))}
+                    </div>
+                    <pre className="min-w-0 flex-1 overflow-x-auto p-2.5 font-mono text-[12px] leading-5 text-fg">
+                      <code>
+                        {responseLines.map((tokens, lineIdx) => (
+                          <div key={lineIdx} className="min-h-5">
+                            {tokens.length === 1 && tokens[0].text === "" ? (
+                              "\n"
+                            ) : (
+                              tokens.map((tok, tokIdx) => (
+                                <span
+                                  key={tokIdx}
+                                  className={TOKEN_CLASS_MAP[tok.kind]}
+                                >
+                                  {tok.text}
+                                </span>
+                              ))
+                            )}
+                          </div>
+                        ))}
+                      </code>
+                    </pre>
                   </div>
                 )}
-
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <p className="text-[11px] leading-4 text-muted">
-                    Headers are sent only with this request and never saved.
-                  </p>
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className="h-7 rounded bg-accent px-3 text-xs font-medium text-bg transition-[color,background-color,opacity,border-color] duration-120 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                  >
-                    {loading ? "Fetching…" : "Fetch & generate"}
-                  </button>
-                </div>
               </div>
-            )}
-          </form>
+            </div>
+          </div>
         )}
 
         {/* Input validation error */}
@@ -709,7 +1537,7 @@ export function InputPanel({
               </button>
             </div>
             <span
-              className={`shrink-0 font-mono text-[11px] ${
+              className={`shrink-0 font-mono text-[11px] tabular-nums ${
                 isOverLimit ? "text-danger" : "text-muted"
               }`}
             >

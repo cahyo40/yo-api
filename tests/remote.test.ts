@@ -3,13 +3,20 @@ import { Readable } from "node:stream";
 import test from "node:test";
 import zlib from "node:zlib";
 import {
+  ALLOWED_HTTP_METHODS,
   MAX_REMOTE_RESPONSE_BYTES,
+  MAX_REQUEST_BODY_BYTES,
   RemoteError,
+  type RemoteIncomingResponse,
+  type RemoteRequestArgs,
+  executeRemoteRequest,
   fetchJsonFromUrl,
   isBlockedHostname,
   isPublicIp,
   parseAndValidateUrl,
   readLimitedJsonStream,
+  readLimitedTextStream,
+  validateHttpMethod,
   validateRemoteHeaders,
 } from "../lib/remote.ts";
 
@@ -320,4 +327,316 @@ test("REM-15: validates custom headers strictly", () => {
       err.status === 400 &&
       err.message === "Invalid value for header 'X-Test'."
   );
+});
+
+
+function makeMockResponse(options: {
+  statusCode: number;
+  statusMessage?: string;
+  headers?: Record<string, string | string[]>;
+  body?: string | Buffer;
+}): RemoteIncomingResponse {
+  const buf =
+    options.body === undefined
+      ? Buffer.alloc(0)
+      : typeof options.body === "string"
+        ? Buffer.from(options.body, "utf8")
+        : options.body;
+  const stream = Readable.from(buf.byteLength > 0 ? [buf] : []) as RemoteIncomingResponse;
+  stream.statusCode = options.statusCode;
+  stream.statusMessage = options.statusMessage ?? "";
+  stream.headers = options.headers ?? {};
+  return stream;
+}
+
+test("REM-16: validateHttpMethod allows GET..OPTIONS and rejects unsupported methods", () => {
+  for (const method of ALLOWED_HTTP_METHODS) {
+    assert.equal(validateHttpMethod(method), method);
+    assert.equal(validateHttpMethod(` ${method.toLowerCase()} `), method);
+  }
+
+  for (const bad of ["TRACE", "CONNECT", "FOO", "", 123, null, undefined]) {
+    assert.throws(
+      () => validateHttpMethod(bad),
+      (err: unknown) =>
+        err instanceof RemoteError &&
+        err.status === 400 &&
+        err.message === "Unsupported HTTP method."
+    );
+  }
+});
+
+test("REM-17: readLimitedTextStream supports non-JSON, empty body, gzip, and 2 MB cap", async () => {
+  const html = await readLimitedTextStream(
+    Readable.from([Buffer.from("<html>error</html>")]),
+    undefined,
+    undefined
+  );
+  assert.equal(html.bodyText, "<html>error</html>");
+  assert.equal(html.sizeBytes, 18);
+
+  const empty = await readLimitedTextStream(
+    Readable.from([]),
+    undefined,
+    undefined
+  );
+  assert.equal(empty.bodyText, "");
+  assert.equal(empty.sizeBytes, 0);
+
+  const gzInput = Buffer.from("hello compressed world", "utf8");
+  const gzBuf = zlib.gzipSync(gzInput);
+  const gunzipped = await readLimitedTextStream(
+    Readable.from([gzBuf]),
+    "gzip",
+    String(gzBuf.byteLength)
+  );
+  assert.equal(gunzipped.bodyText, "hello compressed world");
+  assert.equal(gunzipped.sizeBytes, gzInput.byteLength);
+
+  const oversized = Buffer.alloc(MAX_REMOTE_RESPONSE_BYTES + 1, 0x78);
+  await assert.rejects(
+    () => readLimitedTextStream(Readable.from([oversized]), undefined, undefined),
+    (err: unknown) =>
+      err instanceof RemoteError &&
+      err.status === 413 &&
+      err.message === "Response exceeds the 2 MB limit."
+  );
+});
+
+test("REM-18: executeRemoteRequest validates request body size and GET/HEAD body rules", async () => {
+  await assert.rejects(
+    () =>
+      executeRemoteRequest({
+        method: "GET",
+        url: "https://api.example.com/items",
+        body: "unexpected",
+      }),
+    (err: unknown) =>
+      err instanceof RemoteError &&
+      err.status === 400 &&
+      err.message === "Request body is not allowed for GET or HEAD requests."
+  );
+
+  await assert.rejects(
+    () =>
+      executeRemoteRequest({
+        method: "HEAD",
+        url: "https://api.example.com/items",
+        body: "{}",
+      }),
+    (err: unknown) =>
+      err instanceof RemoteError &&
+      err.status === 400 &&
+      err.message === "Request body is not allowed for GET or HEAD requests."
+  );
+
+  const hugeBody = "a".repeat(MAX_REQUEST_BODY_BYTES + 1);
+  await assert.rejects(
+    () =>
+      executeRemoteRequest({
+        method: "POST",
+        url: "https://api.example.com/items",
+        body: hugeBody,
+      }),
+    (err: unknown) =>
+      err instanceof RemoteError &&
+      err.status === 413 &&
+      err.message === "Request body exceeds the 1 MB limit."
+  );
+});
+
+test("REM-19: executeRemoteRequest enforces SSRF checks on POST and PUT", async () => {
+  await assert.rejects(
+    () =>
+      executeRemoteRequest({
+        method: "POST",
+        url: "http://127.0.0.1/admin",
+        body: '{"ok":true}',
+      }),
+    (err: unknown) =>
+      err instanceof RemoteError &&
+      err.status === 400 &&
+      err.message === "Private or restricted address is blocked."
+  );
+
+  await assert.rejects(
+    () =>
+      executeRemoteRequest(
+        {
+          method: "PUT",
+          url: "https://mixed.example.com/resource",
+          body: '{"id":1}',
+        },
+        {
+          lookup: async () => [
+            { address: "93.184.216.34", family: 4 },
+            { address: "192.168.1.10", family: 4 },
+          ],
+        }
+      ),
+    (err: unknown) =>
+      err instanceof RemoteError &&
+      err.status === 400 &&
+      err.message === "Private or restricted address is blocked."
+  );
+});
+
+test("REM-20: executeRemoteRequest returns 4xx/5xx, redacts set-cookie, tracks timing, and handles HEAD/204", async () => {
+  let capturedArgs: RemoteRequestArgs | null = null;
+  let tick = 0;
+
+  const postErrRes = await executeRemoteRequest(
+    {
+      method: "POST",
+      url: "https://api.example.com/v1/users",
+      body: '{"name":"alice"}',
+    },
+    {
+      now: () => (tick++ === 0 ? 1000 : 1042),
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      customHeaders: [{ name: "Content-Type", value: "application/json" }],
+      requestFn: async (args) => {
+        capturedArgs = args;
+        return makeMockResponse({
+          statusCode: 404,
+          statusMessage: "Not Found",
+          headers: {
+            "Content-Type": "text/plain",
+            "Set-Cookie": ["sid=secret; HttpOnly", "csrf=abc"],
+            "X-Trace": "t-1",
+          },
+          body: "missing user",
+        });
+      },
+    }
+  );
+
+  assert.ok(capturedArgs);
+  assert.equal((capturedArgs as RemoteRequestArgs).method, "POST");
+  assert.equal(
+    (capturedArgs as RemoteRequestArgs).bodyBuffer?.toString("utf8"),
+    '{"name":"alice"}'
+  );
+  assert.equal(postErrRes.status, 404);
+  assert.equal(postErrRes.statusText, "Not Found");
+  assert.equal(postErrRes.durationMs, 42);
+  assert.equal(postErrRes.sizeBytes, 12);
+  assert.equal(postErrRes.bodyText, "missing user");
+  assert.equal(postErrRes.isJson, false);
+  assert.deepEqual(postErrRes.headers, {
+    "content-type": "text/plain",
+    "set-cookie": "[redacted]",
+    "x-trace": "t-1",
+  });
+
+  const headRes = await executeRemoteRequest(
+    {
+      method: "HEAD",
+      url: "https://api.example.com/health",
+    },
+    {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      requestFn: async () =>
+        makeMockResponse({
+          statusCode: 200,
+          statusMessage: "OK",
+          headers: { "Content-Length": "12345" },
+          body: "should not be read",
+        }),
+    }
+  );
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.bodyText, "");
+  assert.equal(headRes.sizeBytes, 0);
+  assert.equal(headRes.isJson, false);
+
+  const noContentRes = await executeRemoteRequest(
+    {
+      method: "DELETE",
+      url: "https://api.example.com/items/1",
+    },
+    {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      requestFn: async () =>
+        makeMockResponse({
+          statusCode: 204,
+          statusMessage: "No Content",
+          headers: {},
+        }),
+    }
+  );
+  assert.equal(noContentRes.status, 204);
+  assert.equal(noContentRes.bodyText, "");
+  assert.equal(noContentRes.sizeBytes, 0);
+  assert.equal(noContentRes.isJson, false);
+});
+
+test("REM-21: executeRemoteRequest redirect rules (302 method switch, 307 preserve, cross-origin header strip)", async () => {
+  const hops302: RemoteRequestArgs[] = [];
+  const res302 = await executeRemoteRequest(
+    {
+      method: "POST",
+      url: "https://api.example.com/start",
+      body: '{"x":1}',
+    },
+    {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      customHeaders: [{ name: "Authorization", value: "Bearer tok" }],
+      requestFn: async (args) => {
+        hops302.push(args);
+        if (hops302.length === 1) {
+          return makeMockResponse({
+            statusCode: 302,
+            headers: { location: "https://other.example.com/done" },
+          });
+        }
+        return makeMockResponse({
+          statusCode: 200,
+          statusMessage: "OK",
+          body: '{"ok":true}',
+        });
+      },
+    }
+  );
+
+  assert.equal(hops302.length, 2);
+  assert.equal(hops302[0].method, "POST");
+  assert.equal(hops302[0].headers["Authorization"], "Bearer tok");
+  assert.equal(hops302[0].bodyBuffer?.toString("utf8"), '{"x":1}');
+  assert.equal(hops302[1].method, "GET");
+  assert.equal(hops302[1].bodyBuffer, undefined);
+  assert.equal(hops302[1].headers["Authorization"], undefined);
+  assert.equal(res302.isJson, true);
+  assert.equal(res302.bodyText, '{"ok":true}');
+
+  const hops307: RemoteRequestArgs[] = [];
+  await executeRemoteRequest(
+    {
+      method: "POST",
+      url: "https://api.example.com/v1",
+      body: '{"keep":true}',
+    },
+    {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      customHeaders: [{ name: "Authorization", value: "Bearer tok" }],
+      requestFn: async (args) => {
+        hops307.push(args);
+        if (hops307.length === 1) {
+          return makeMockResponse({
+            statusCode: 307,
+            headers: { location: "/v2" },
+          });
+        }
+        return makeMockResponse({
+          statusCode: 200,
+          body: '{"ok":true}',
+        });
+      },
+    }
+  );
+
+  assert.equal(hops307.length, 2);
+  assert.equal(hops307[1].method, "POST");
+  assert.equal(hops307[1].bodyBuffer?.toString("utf8"), '{"keep":true}');
+  assert.equal(hops307[1].headers["Authorization"], "Bearer tok");
 });

@@ -11,6 +11,7 @@ export type OutputPanelProps = {
   typeName: string;
   loading: boolean;
   error: string | null;
+  emptyMessage?: string;
   activeLanguage: LanguageInfo | undefined;
   modifiedOptionsCount: number;
   onOpenOptions: () => void;
@@ -37,6 +38,7 @@ export function OutputPanel({
   typeName,
   loading,
   error,
+  emptyMessage,
   activeLanguage,
   modifiedOptionsCount,
   onOpenOptions,
@@ -238,7 +240,7 @@ export function OutputPanel({
           </div>
         ) : code.length === 0 ? (
           <p className="p-4 text-xs text-muted">
-            Paste JSON or enter an endpoint URL to generate models.
+            {emptyMessage ?? "Paste JSON or enter an endpoint URL to generate models."}
           </p>
         ) : (
           <div className="flex min-h-full">
